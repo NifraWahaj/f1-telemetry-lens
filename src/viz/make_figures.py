@@ -48,7 +48,7 @@ def confusion_matrices():
     fig, axes = plt.subplots(1, 2, figsize=(13, 5.6))
     for ax, col, title in [
         (axes[0], "oof_pred_intrack", "Same-circuit (stratified 5-fold)"),
-        (axes[1], "oof_pred_crosscircuit", "Cross-circuit (GroupKFold by race)"),
+        (axes[1], "oof_pred_crosscircuit", "Cross-circuit (leave-one-circuit-out)"),
     ]:
         cm = confusion_matrix(oof["Driver"], oof[col], labels=DRIVERS, normalize="true")
         acc = (oof["Driver"] == oof[col]).mean()
@@ -86,7 +86,7 @@ def umap_embedding():
     ax.set_yticks([])
     ax.set_xlabel("UMAP 1")
     ax.set_ylabel("UMAP 2")
-    ax.set_title("1D-CNN lap embeddings (32-dim → UMAP 2D), all 12 races")
+    ax.set_title("1D-CNN lap embeddings (32-dim → UMAP 2D), final encoder")
     leg = ax.legend(loc="best", frameon=True, markerscale=3, fontsize=9)
     leg.get_frame().set_facecolor(BG)
     leg.get_frame().set_edgecolor(GRID)
@@ -110,19 +110,23 @@ def feature_importance():
 def model_comparison():
     ce = pd.read_csv(FEATURES_DIR / "all_races_cnn_history.csv")
     sc = pd.read_csv(FEATURES_DIR / "all_races_contrastive_history.csv")
+    ce_folds = pd.read_csv(FEATURES_DIR / "all_races_cnn_folds.csv")
+    sc_folds = pd.read_csv(FEATURES_DIR / "all_races_contrastive_folds.csv")
+    ce_val = ce.groupby("epoch")["val_acc"].mean()
+    sc_val = sc.groupby("epoch")["val_knn_acc"].mean()
     oof = pd.read_csv(FEATURES_DIR / "all_races_oof_predictions.csv")
     xgb_cross = (oof["Driver"] == oof["oof_pred_crosscircuit"]).mean()
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 5), gridspec_kw={"width_ratios": [1.5, 1]})
     ax = axes[0]
-    ax.plot(ce["epoch"], ce["val_acc"], color="#3b82f6", lw=2, label="CNN, cross-entropy (val acc)")
-    ax.plot(sc["epoch"], sc["val_knn_acc"], color="#34d399", lw=2, label="CNN, SupCon (k-NN val acc)")
+    ax.plot(ce_val.index, ce_val, color="#3b82f6", lw=2, label="CNN, cross-entropy (val acc)")
+    ax.plot(sc_val.index, sc_val, color="#34d399", lw=2, label="CNN, SupCon (k-NN val acc)")
     ax.axhline(xgb_cross, color="#f97316", ls="--", lw=1.5, label=f"XGBoost cross-circuit ({xgb_cross:.1%})")
     ax.axhline(1 / 6, color=MUTED, ls=":", lw=1.2, label="Random (16.7%)")
     ax.set_ylim(0, 1.02)
     ax.set_xlabel("Epoch")
-    ax.set_ylabel("Accuracy on held-out circuits")
-    ax.set_title("Training curves, validated on unseen circuits")
+    ax.set_ylabel("Validation accuracy")
+    ax.set_title("Validation circuit accuracy, mean of 6 folds")
     ax.grid(True, color=GRID, lw=0.6)
     leg = ax.legend(loc="lower right", fontsize=9)
     leg.get_frame().set_facecolor(BG)
@@ -130,14 +134,14 @@ def model_comparison():
 
     ax = axes[1]
     labels = ["XGBoost\n9 features", "CNN\ncross-entropy", "CNN\nSupCon"]
-    vals = [xgb_cross, ce["val_acc"].max(), sc["val_knn_acc"].max()]
+    vals = [xgb_cross] + [np.average(f["test_acc"], weights=f["n_test"]) for f in (ce_folds, sc_folds)]
     bars = ax.bar(labels, vals, color=["#f97316", "#3b82f6", "#34d399"], width=0.6)
     for b, v in zip(bars, vals):
         ax.text(b.get_x() + b.get_width() / 2, v + 0.02, f"{v:.1%}", ha="center",
                 fontweight="bold", color=TEXT)
     ax.axhline(1 / 6, color=MUTED, ls=":", lw=1.2)
     ax.set_ylim(0, 1.1)
-    ax.set_title("Cross-circuit accuracy (best checkpoint)")
+    ax.set_title("Accuracy on unseen circuits")
     ax.spines[["top", "right"]].set_visible(False)
     _save(fig, "results_model_comparison.png")
 
