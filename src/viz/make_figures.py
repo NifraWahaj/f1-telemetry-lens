@@ -146,6 +146,57 @@ def model_comparison():
     _save(fig, "results_model_comparison.png")
 
 
+def car_vs_driver():
+    pairs = pd.read_csv(FEATURES_DIR / "teammate_pairs.csv")
+    cnn = pairs[pairs["model"] == "cnn"].groupby("pair")["balanced_acc"].agg(["mean", "min", "max"])
+    xgb = pairs[pairs["model"] == "xgboost"].set_index("pair")["balanced_acc"]
+    cnn = cnn.sort_values("mean", ascending=False)
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5), gridspec_kw={"wspace": 0.3})
+    ax, x = axes[0], np.arange(len(cnn))
+    ax.bar(x - 0.2, cnn["mean"], 0.38, color="#3b82f6", label="CNN (mean and range of 3 runs)",
+           yerr=[cnn["mean"] - cnn["min"], cnn["max"] - cnn["mean"]], ecolor=TEXT, capsize=3)
+    ax.bar(x + 0.2, xgb[cnn.index], 0.38, color="#f97316", label="XGBoost")
+    ax.axhline(0.5, color=MUTED, ls=":", lw=1.2, label="Guessing")
+    ax.set_xticks(x, cnn.index)
+    ax.set_ylim(0, 1.18)
+    ax.set_ylabel("Balanced accuracy, unseen circuits")
+    ax.set_title("Telling teammates apart")
+    leg = ax.legend(fontsize=9, loc="upper right", ncols=3)
+    leg.get_frame().set_facecolor(BG)
+    leg.get_frame().set_edgecolor(GRID)
+
+    grid = pd.read_csv(FEATURES_DIR / "grid_predictions.csv")
+    preds = [c for c in grid.columns if c.startswith("pred_")]
+    teams = {"Himself": None, "Ferrari": ["LEC", "SAI"], "Mercedes": ["HAM", "RUS"], "Other": None}
+    colors = {"Himself": "#34d399", "Ferrari": ACCENT, "Mercedes": "#5eead4", "Other": "#5a5a70"}
+    labels = {"Himself": "Himself", "Ferrari": "A Ferrari driver", "Mercedes": "A Mercedes driver",
+              "Other": "Someone else"}
+    ax = axes[1]
+    for y, (driver, new) in enumerate([("SAI", True), ("SAI", False), ("HAM", True), ("HAM", False)]):
+        laps = grid[(grid["Driver"] == driver) & ((grid["Season"] == 2025) == new)]
+        guess = laps[preds].stack()
+        share = {"Himself": (guess == driver).mean()}
+        for team in ("Ferrari", "Mercedes"):
+            share[team] = (guess.isin(teams[team]) & (guess != driver)).mean()
+        share["Other"] = 1 - sum(share.values())
+        left = 0
+        for name, v in share.items():
+            ax.barh(y, v, left=left, color=colors[name], label=labels[name] if y == 0 else None)
+            if v > 0.06:
+                ax.text(left + v / 2, y, f"{v:.0%}", ha="center", va="center", color="#08080e",
+                        fontweight="bold", fontsize=10)
+            left += v
+    ax.set_yticks(range(4), ["SAI 2025\n(Williams)", "SAI 2023-24\n(Ferrari)",
+                             "HAM 2025\n(Ferrari)", "HAM 2023-24\n(Mercedes)"])
+    ax.set_xlim(0, 1)
+    ax.set_xlabel("Share of laps")
+    ax.set_title("Who the CNN thinks is driving", pad=30)
+    ax.legend(fontsize=9, ncols=4, loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False)
+    ax.spines[["top", "right"]].set_visible(False)
+    _save(fig, "results_car_vs_driver.png")
+
+
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     print("Generating README figures...")
@@ -153,6 +204,7 @@ def main():
     umap_embedding()
     feature_importance()
     model_comparison()
+    car_vs_driver()
 
 
 if __name__ == "__main__":

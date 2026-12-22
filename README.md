@@ -23,7 +23,7 @@
 
 ## TL;DR
 
-Every driver has a signature in how they brake, use the throttle, and shift gears. This project tests whether a model can learn that signature from raw FastF1 telemetry and still recognise the driver **on circuits it has never seen**.
+Do drivers have a signature in how they brake, use the throttle and shift gears? This project tests whether a model can learn one from raw telemetry, recognise the driver **on circuits it has never seen**, and tell the driver apart from the car.
 
 - **Data:** 3,582 race laps · 6 drivers (VER, HAM, ALO, LEC, SAI, NOR) · 12 Grands Prix across the 2023 and 2024 seasons
 - **Models:** an interpretable **XGBoost** baseline on 9 engineered features, a **1D-CNN** encoder trained on raw sequences, and a **Supervised Contrastive (SupCon)** variant
@@ -36,6 +36,8 @@ Every driver has a signature in how they brake, use the throttle, and shift gear
 | XGBoost | 9 hand-crafted per-lap features | 85.3% | **44.7%** |
 | 1D-CNN (cross-entropy) | Raw throttle / brake / speed / gear | – | **93.9%** |
 | 1D-CNN (SupCon, k-NN probe) | Raw throttle / brake / speed / gear | – | **91.8%** |
+
+> **Driver or car?** Mostly the car. When Hamilton and Sainz changed teams in 2025, a CNN trained on 2023–24 recognised them on only 5% of laps and usually named a driver from the team that built their new car or engine. It can still tell teammates apart 76–90% of the time, so there is a driver signal too. [Details below](#5-driver-or-car).
 
 > **Correction.** Earlier versions of this README reported 61.2% (XGBoost), 94.2% (CNN) and 97.9% (SupCon). That split grouped laps by season and race, so a model tested on 2024 Monaco could have trained on 2023 Monaco. The CNN checkpoints were also chosen on the test races. The table above fixes both.
 
@@ -136,6 +138,35 @@ The **SupCon loss** pulls same-driver laps together and pushes other drivers' la
 
 Suzuka gives drivers away most: five of its six detected corners score 39% or more. This test uses the same circuit in both seasons, so its scores cannot be compared with the unseen-circuit results above. The Corners tab shows every circuit.
 
+### 5. Driver or car?
+
+<img src="outputs/figures/results_car_vs_driver.png" alt="Teammate and team-change tests" width="100%">
+
+[`car_vs_driver.py`](src/models/car_vs_driver.py) runs two tests, always on circuits the model has not seen. They use telemetry from [OpenF1](https://openf1.org), which covers more drivers and 2025.
+
+**Teammates, 2023–24.** Both drivers have the same car, so a model that only knew the car would score 50%.
+
+| Pair | CNN, mean of 3 runs | Range | XGBoost |
+|---|:---:|:---:|:---:|
+| LEC / SAI | 89.5% | 83–95% | 73.0% |
+| HAM / RUS | 89.2% | 86–92% | 71.2% |
+| ALO / STR | 80.4% | 78–85% | 62.3% |
+| NOR / PIA | 77.4% | 74–82% | 51.3% |
+| VER / PER | 76.4% | 72–81% | 62.2% |
+
+Some cars log full throttle as 99 and others as 100. Removing that difference left the results within a few points, so it is not what the CNN relies on.
+
+**Changing teams.** A ten-driver CNN is trained on 2023–24 and tested on 2025.
+
+| Drivers | 2023–24 | 2025 |
+|---|:---:|:---:|
+| Seven who stayed | 71% | 63% |
+| HAM and SAI, who moved | 87% | **5%** |
+
+In the Ferrari, Hamilton is taken for Sainz or Leclerc on 96% of laps. In the Williams, which has a Mercedes engine, Sainz is taken for Hamilton or Russell on 81%.
+
+So the CNN learns the car first and the driver second. The accuracies at the top of this page measure how well it recognises a driver **in a particular car**, and the fingerprint does not follow a driver to a new team.
+
 ---
 
 ## How it works
@@ -186,15 +217,16 @@ flowchart LR
 
 ## Limitations & honest caveats
 
-- **Car vs. driver confound (the main open question).** An early CNN reached 99.4% because it used RPM, which mostly reflects the power unit. After removing it, the CNN still beats XGBoost by about 49 points. This may be fine-grained driving style that summary features lose, or car/aero signal that leaks through `Speed` and `nGear`. LEC and SAI drove the same car, and the CNN swaps them on only 3% of their laps, which is encouraging, but one teammate pair is not enough to settle it.
+- **The car dominates.** RPM was removed because it mostly reflects the power unit (an early CNN reached 99.4% with it), but `Speed` and `nGear` still carry the car. The [2025 test](#5-driver-or-car) shows how much. Only two drivers changed teams, and regulations and car development also shift between seasons.
 - **Small number of classes.** Six drivers on four teams, with LEC/SAI as the only teammate pair, make the identification task easier than real-world use.
 - **Single seed, six circuits.** Accuracy ranges from 87% to 99% depending on the test circuit, so small differences between models should not be over-read.
 
 ## Roadmap
 
-- [ ] **Teammate study:** VER vs. PÉR, HAM vs. RUS, NOR vs. PIA in identical machinery, to separate driver style from the car
+- [x] **Teammate study:** five pairs in the same car
 - [x] **Leave-one-circuit-out test split** for the CNNs, separate from checkpoint selection
-- [ ] **Cross-team stability:** does the fingerprint follow a driver who changes teams (e.g. HAM 2025, SAI 2025)?
+- [x] **Cross-team stability:** HAM and SAI in 2025
+- [ ] **Remove the car:** train the encoder so that it cannot predict the team, then repeat the 2025 test
 - [x] **Corner-level fingerprints:** which corners reveal the most about a driver
 - [ ] **Anomaly detection:** flag laps that are out of distribution for a driver (damage, tyre drop-off, safety car)
 
@@ -223,6 +255,9 @@ python src/models/baseline.py             # XGBoost: stratified + leave-one-circ
 python src/models/cnn_encoder.py          # 1D-CNN (cross-entropy): 6 folds, final encoder, UMAP
 python src/models/contrastive_encoder.py  # 1D-CNN (SupCon) variant
 python src/features/corners.py            # score each corner on its own
+python src/data/fetch_openf1.py           # teammates and 2025, about 45 min, no account needed
+python src/models/car_vs_driver.py pairs  # teammate test
+python src/models/car_vs_driver.py grid   # team-change test
 python src/viz/make_figures.py            # regenerate README figures
 pytest tests                              # split and resampling checks (pip install -r requirements-dev.txt)
 ```
@@ -239,6 +274,7 @@ f1-telemetry-lens/
 ├── app/lap_upload.py             # reads an uploaded lap and matches it to a driver
 ├── src/
 │   ├── data/fetch_telemetry.py   # FastF1 ingestion, lap filtering, parquet cache
+│   ├── data/fetch_openf1.py      # OpenF1 download for the car vs. driver tests
 │   ├── features/engineer.py      # 9 driving-style features
 │   ├── features/corners.py       # how well each corner identifies a driver
 │   ├── models/
@@ -256,7 +292,7 @@ f1-telemetry-lens/
 
 ## Tech stack
 
-**ML:** PyTorch · XGBoost · scikit-learn · SHAP · UMAP  **Data:** FastF1 · pandas · NumPy · PyArrow  **App:** Streamlit · Plotly · NumPy audio synthesis
+**ML:** PyTorch · XGBoost · scikit-learn · SHAP · UMAP  **Data:** FastF1 · OpenF1 · pandas · NumPy · PyArrow  **App:** Streamlit · Plotly · NumPy audio synthesis
 
 ---
 

@@ -339,6 +339,8 @@ def load_all_data():
         embed_df    = opt_csv(f"{tag}_embeddings.csv"),
         corners     = opt_csv("corner_scores.csv"),
         traces      = opt_csv("corner_speed_traces.csv"),
+        pairs       = opt_csv("teammate_pairs.csv"),
+        grid        = opt_csv("grid_predictions.csv"),
         sup_folds   = opt_csv(f"{tag}_contrastive_folds.csv"),
     )
 
@@ -774,7 +776,8 @@ with tab_overview:
         "hand-crafted style metrics averaged per driver &mdash; interpretable, but "
         "coarse. On the right, a 1D-CNN's own 32-dimensional representation of every "
         "individual lap, projected to 2D. Nobody told the network what to look for; the "
-        "clusters are what it decided mattered.</div>",
+        "clusters are what it decided mattered, and the Model tab shows that much of it is "
+        "the car.</div>",
         unsafe_allow_html=True,
     )
 
@@ -1192,17 +1195,44 @@ with tab_model:
       channel lowered it, but the CNN still scores far above the feature-based
       model, which suggests <code>Speed</code> and <code>nGear</code> carry residual
       car and aero signal too.</p>
-      <p style='margin:0 0 0.9rem;'><b style='color:{TEXT};'>The clean experiment has not
-      been run yet.</b> Comparing team-mates in identical machinery — Verstappen against
-      Pérez, Leclerc against Sainz — would separate driver from car properly. Until then
-      every number here should be read as "driver and car combined".</p>
+      <p style='margin:0 0 0.9rem;'><b style='color:{TEXT};'>The fingerprint belongs to
+      the car more than the driver.</b> The tests below use team-mates in the same car,
+      and Hamilton and Sainz after they changed teams for 2025.</p>
       <p style='margin:0;'><b style='color:{TEXT};'>Two seasons is a narrow window.</b>
       Twelve races across 2023–2024 keeps the driver line-ups stable, which is what makes
-      the comparison tractable, but it also means these fingerprints are not tested
-      against regulation changes or mid-career team moves.</p>
+      the comparison tractable, but the main results do not cover regulation changes.</p>
     </div>""", unsafe_allow_html=True)
 
     st.markdown("<div style='height:1.4rem'></div>", unsafe_allow_html=True)
+
+    if D["pairs"] is not None and D["grid"] is not None:
+        cnn_pairs = D["pairs"][D["pairs"]["model"] == "cnn"]
+        pair_acc = cnn_pairs.groupby("pair")["balanced_acc"].mean().sort_values(ascending=False)
+        grid = D["grid"]
+        preds = [c for c in grid.columns if c.startswith("pred_")]
+        hit = grid[preds].eq(grid["Driver"], axis=0).mean(axis=1)
+        moved, new = grid["Driver"].isin(["HAM", "SAI"]), grid["Season"] == 2025
+        stayed = ~moved & (grid["Driver"] != "PER")
+
+        pcol, gcol = st.columns(2, gap="large")
+        with pcol:
+            slabel("Telling team-mates apart")
+            body = "".join(f"<tr><td>{p}</td><td>{v*100:.0f}%</td></tr>" for p, v in pair_acc.items())
+            st.markdown(f"<div class='panel'><table class='kv'>{body}</table>"
+                        "<div class='metric-note' style='margin-top:0.8rem;'>CNN on unseen "
+                        "circuits. Same car, so knowing only the car would score 50%.</div></div>",
+                        unsafe_allow_html=True)
+        with gcol:
+            slabel("Trained on 2023–24, tested on 2025")
+            body = "".join(
+                f"<tr><td>{label}</td><td>{hit[who & ~new].mean()*100:.0f}% → "
+                f"{hit[who & new].mean()*100:.0f}%</td></tr>"
+                for label, who in [("Seven drivers who stayed", stayed), ("HAM and SAI, who moved", moved)])
+            st.markdown(f"<div class='panel'><table class='kv'>{body}</table>"
+                        "<div class='metric-note' style='margin-top:0.8rem;'>Accuracy in 2023–24 → "
+                        "2025. In new cars, both are usually mistaken for drivers of the team "
+                        "whose car or engine they now have.</div></div>", unsafe_allow_html=True)
+        st.markdown("<div style='height:1.4rem'></div>", unsafe_allow_html=True)
 
     if "cnn_acc" in metrics and "sup_acc" in metrics:
         slabel("Encoder comparison on unseen circuits")
