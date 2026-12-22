@@ -27,17 +27,17 @@ Every driver has a signature in how they brake, use the throttle, and shift gear
 
 - **Data:** 3,582 race laps · 6 drivers (VER, HAM, ALO, LEC, SAI, NOR) · 12 Grands Prix across the 2023 and 2024 seasons
 - **Models:** an interpretable **XGBoost** baseline on 9 engineered features, a **1D-CNN** encoder trained on raw sequences, and a **Supervised Contrastive (SupCon)** variant
-- **Evaluation:** whole circuits held out with `GroupKFold`/`GroupShuffleSplit`, so no lap from a test track appears in training
+- **Evaluation:** leave-one-circuit-out. Both seasons of the test circuit are removed from training, and the CNNs pick their checkpoint on a separate validation circuit
 - **Product:** an interactive [Streamlit dashboard](https://f1-telemetry-lens.streamlit.app/) with a blind-identification challenge and a lap *sonifier* that turns telemetry into audio
 
 | Model | Input | Same-circuit acc. | **Cross-circuit acc.** |
 |---|---|:---:|:---:|
 | Random baseline | – | 16.7% | 16.7% |
-| XGBoost | 9 hand-crafted per-lap features | 84.4% | **61.2%** |
-| 1D-CNN (cross-entropy) | Raw throttle / brake / speed / gear | – | **94.2%** |
-| 1D-CNN (SupCon, k-NN probe) | Raw throttle / brake / speed / gear | – | **97.9%** |
+| XGBoost | 9 hand-crafted per-lap features | 85.3% | **44.7%** |
+| 1D-CNN (cross-entropy) | Raw throttle / brake / speed / gear | – | **93.9%** |
+| 1D-CNN (SupCon, k-NN probe) | Raw throttle / brake / speed / gear | – | **91.8%** |
 
-> **Note on the results.** An early CNN version reached 99.4% because it was using RPM, which mostly reflects the **power unit** rather than the driver. I found the leak, removed the channel, and wrote it up. The [Limitations](#limitations--honest-caveats) section covers the car-vs-driver confound that is still open.
+> **Correction.** Earlier versions of this README reported 61.2% (XGBoost), 94.2% (CNN) and 97.9% (SupCon). That split grouped laps by season and race, so a model tested on 2024 Monaco could have trained on 2023 Monaco. The CNN checkpoints were also chosen on the test races. The table above fixes both.
 
 ---
 
@@ -60,7 +60,7 @@ The app has four tabs with no sidebar, and each control sits next to the chart i
 </tr>
 <tr>
 <td colspan="2" valign="top">
-<b>Model</b>: feature importances, CNN training curves on held-out circuits, the gap between the two cross-validation schemes, and the known limitations.
+<b>Model</b>: feature importances, CNN training curves, the gap between the two cross-validation schemes, and the known limitations.
 <br><br>
 <img src="outputs/figures/screenshot_dashboard_04.png" alt="Model analysis">
 </td>
@@ -77,7 +77,7 @@ All figures below are generated from the current 12-race artefacts by [`src/viz/
 
 <img src="outputs/figures/results_confusion_matrix.png" alt="XGBoost confusion matrices" width="100%">
 
-The same XGBoost model is evaluated two ways. With **stratified 5-fold** (laps from one race can appear in both train and validation) it reaches 84.4%. With **GroupKFold by race** (entire circuits held out) it reaches 61.2%. The **23-point gap** shows that a real share of the hand-crafted signal is track-specific. VER, ALO and NOR stay distinctive on unseen tracks. LEC and HAM, both smooth drivers who lean heavily on trail braking, are the most often confused.
+The same XGBoost model is evaluated two ways. With **stratified 5-fold** (laps from one race can appear in both train and validation) it reaches 85.3%. With **leave-one-circuit-out** it reaches 44.7%, still well above the 16.7% random baseline. The **41-point gap** shows that most of the hand-crafted signal is track-specific. ALO holds up best on unseen tracks (67% recall) and NOR worst (25%, more often predicted as VER). Monaco is the hardest circuit at 27%.
 
 <table>
 <tr>
@@ -102,13 +102,23 @@ The same XGBoost model is evaluated two ways. With **stratified 5-fold** (laps f
 
 <img src="outputs/figures/results_umap_embeddings.png" alt="UMAP of CNN embeddings" width="100%">
 
-The CNN never sees engineered features. It receives four raw channels resampled to 750 timesteps and learns a **32-dimensional embedding per lap**. Projected with UMAP, laps from 12 races form six clearly separated driver clusters (silhouette **0.51** for cross-entropy, **0.90** cosine for SupCon). For every driver, laps by the same driver are 2.3×–3.3× closer to each other than to other drivers' laps.
+The CNN never sees engineered features. It receives four raw channels resampled to 750 timesteps and learns a **32-dimensional embedding per lap**. The plot shows the final encoder, which was trained on all of these laps, so it is an illustration and not a test. On circuits the encoder has not seen, the silhouette score averages **0.56**.
 
-### 3. A contrastive objective beats training through a classifier
+### 3. Accuracy on circuits the model has never seen
 
 <img src="outputs/figures/results_model_comparison.png" alt="Model comparison" width="100%">
 
-Replacing cross-entropy with a **SupCon loss**, which pulls same-driver laps together and pushes other drivers' laps apart, makes training more stable and the embedding space tighter. This matches what the representation-learning literature reports for small datasets.
+| Test circuit | CNN (cross-entropy) | CNN (SupCon) |
+|---|:---:|:---:|
+| Bahrain | 97.2% | 87.1% |
+| Monaco | 93.5% | 98.4% |
+| Monza | 86.7% | 78.4% |
+| Silverstone | 87.1% | 87.1% |
+| Singapore | 98.2% | 98.2% |
+| Suzuka | 98.6% | 99.3% |
+| **All laps** | **93.9%** | **91.8%** |
+
+The **SupCon loss** pulls same-driver laps together and pushes other drivers' laps apart. It looked better than cross-entropy under the old split, but that advantage does not hold here. The two are close, results vary a lot by circuit, and each was trained with a single seed. Monza and Silverstone are the weak spots for both.
 
 ---
 
@@ -119,7 +129,7 @@ flowchart LR
     A[FastF1 API<br/>12 races × 6 drivers] --> B[fetch_telemetry.py<br/>per-lap parquet,<br/>outlier laps filtered]
     B --> C[engineer.py<br/>9 style features]
     B --> D[Raw sequences<br/>4 ch × 750 steps]
-    C --> E[XGBoost<br/>stratified + GroupKFold]
+    C --> E[XGBoost<br/>stratified + leave-one-circuit-out]
     D --> F[1D-CNN encoder<br/>cross-entropy]
     D --> G[1D-CNN encoder<br/>SupCon loss]
     F --> H[32-dim embeddings<br/>→ UMAP]
@@ -160,14 +170,14 @@ flowchart LR
 
 ## Limitations & honest caveats
 
-- **Car vs. driver confound (the main open question).** RPM range is set by the power unit, and including it pushed CNN accuracy to a suspicious 99.4%. After removing it, the CNNs still beat XGBoost by more than 30 points. This may be fine-grained driving style that summary features lose, or it may be car/aero signal that still leaks through `Speed` and `nGear` (top speed and gearing differ by team). The clean test is the **teammate experiment** below.
+- **Car vs. driver confound (the main open question).** An early CNN reached 99.4% because it used RPM, which mostly reflects the power unit. After removing it, the CNN still beats XGBoost by about 49 points. This may be fine-grained driving style that summary features lose, or car/aero signal that leaks through `Speed` and `nGear`. LEC and SAI drove the same car, and the CNN swaps them on only 3% of their laps, which is encouraging, but one teammate pair is not enough to settle it.
 - **Small number of classes.** Six drivers on four teams, with LEC/SAI as the only teammate pair, make the identification task easier than real-world use.
-- **Checkpoint selection.** CNN checkpoints are selected on the held-out-circuit validation split, so the CNN numbers are slightly optimistic. A separate test split of circuits would remove this bias.
+- **Single seed, six circuits.** Accuracy ranges from 87% to 99% depending on the test circuit, so small differences between models should not be over-read.
 
 ## Roadmap
 
-- [ ] **Teammate study:** VER vs. PÉR, LEC vs. SAI, HAM vs. RUS in identical machinery, to separate driver style from the car
-- [ ] **Leave-one-circuit-out test split** for the CNNs, separate from checkpoint selection
+- [ ] **Teammate study:** VER vs. PÉR, HAM vs. RUS, NOR vs. PIA in identical machinery, to separate driver style from the car
+- [x] **Leave-one-circuit-out test split** for the CNNs, separate from checkpoint selection
 - [ ] **Cross-team stability:** does the fingerprint follow a driver who changes teams (e.g. HAM 2025, SAI 2025)?
 - [ ] **Corner-level fingerprints:** which corners reveal the most about a driver
 - [ ] **Anomaly detection:** flag laps that are out of distribution for a driver (damage, tyre drop-off, safety car)
@@ -193,10 +203,11 @@ Drivers and races are set in [`config.yaml`](config.yaml). Any FastF1-supported 
 ```bash
 python src/data/fetch_telemetry.py        # download + cache telemetry (~200 MB, first run only)
 python src/features/engineer.py           # per-lap style features
-python src/models/baseline.py             # XGBoost: stratified + GroupKFold OOF predictions
-python src/models/cnn_encoder.py          # 1D-CNN (cross-entropy) + embeddings + UMAP
+python src/models/baseline.py             # XGBoost: stratified + leave-one-circuit-out
+python src/models/cnn_encoder.py          # 1D-CNN (cross-entropy): 6 folds, final encoder, UMAP
 python src/models/contrastive_encoder.py  # 1D-CNN (SupCon) variant
 python src/viz/make_figures.py            # regenerate README figures
+pytest tests                              # split and resampling checks (pip install pytest)
 ```
 
 Exploratory analysis lives in [`notebooks/`](notebooks/) (data exploration → features → baseline + SHAP → embeddings).
@@ -213,9 +224,11 @@ f1-telemetry-lens/
 │   ├── features/engineer.py      # 9 driving-style features
 │   ├── models/
 │   │   ├── baseline.py           # XGBoost + dual CV scheme
+│   │   ├── splits.py             # leave-one-circuit-out folds
 │   │   ├── cnn_encoder.py        # 1D-CNN, cross-entropy
 │   │   └── contrastive_encoder.py# 1D-CNN, SupCon loss
 │   └── viz/make_figures.py       # README figures from saved artefacts
+├── tests/                        # split and resampling tests
 ├── notebooks/                    # EDA and analysis
 ├── data/features/                # features, OOF predictions, embeddings, UMAP coords
 ├── outputs/{models,figures}/     # trained models and figures
