@@ -20,6 +20,8 @@ from scipy.signal import sawtooth
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from lap_upload import SPEED_TO_KMH, LapError, load_encoder, match_lap, read_lap, rename_columns
+
 st.set_page_config(
     page_title="F1 Telemetry Lens",
     layout="wide",
@@ -334,6 +336,9 @@ def load_all_data():
         fi_df       = pd.read_csv(os.path.join(features_dir, f"{tag}_feature_importance.csv")),
         oof_df      = opt_csv(f"{tag}_oof_predictions.csv"),
         cnn_folds   = opt_csv(f"{tag}_cnn_folds.csv"),
+        embed_df    = opt_csv(f"{tag}_embeddings.csv"),
+        corners     = opt_csv("corner_scores.csv"),
+        traces      = opt_csv("corner_speed_traces.csv"),
         sup_folds   = opt_csv(f"{tag}_contrastive_folds.csv"),
     )
 
@@ -625,6 +630,53 @@ def sonify_lap(lap_df, sample_rate: int = SAMPLE_RATE) -> tuple:
     return audio.astype(np.float32), sample_rate
 
 
+def make_corner_map(trace, corners):
+    fig = go.Figure(go.Scatter(
+        x=trace["distance_m"], y=trace["speed"], mode="lines", name="Median speed",
+        line=dict(color=TEXT_MUTE, width=1.5), hoverinfo="skip",
+    ))
+    fig.add_trace(go.Scatter(
+        x=corners["apex_m"], y=np.interp(corners["apex_m"], trace["distance_m"], trace["speed"]),
+        mode="markers+text", text=corners["corner"], textposition="bottom center",
+        textfont=dict(size=11, color=TEXT_DIM), customdata=corners["accuracy"] * 100,
+        marker=dict(size=14, color=corners["accuracy"] * 100, cmin=100 / 6, cmax=60,
+                    colorscale=[[0, "#2a2a3d"], [0.5, "#7a2530"], [1, ACCENT]],
+                    colorbar=dict(title="Accuracy %", thickness=10,
+                                  tickfont=dict(size=9, color=TEXT_MUTE))),
+        hovertemplate="Corner %{text} · %{customdata:.0f}% accuracy<extra></extra>",
+    ))
+    fig.update_layout(**base_layout(360, legend=False), showlegend=False)
+    fig.update_xaxes(title_text="Distance (m)", gridcolor=BORDER)
+    fig.update_yaxes(title_text="Speed (km/h)", gridcolor=BORDER)
+    fig.update_yaxes(range=[0, trace["speed"].max() * 1.08])
+    return fig
+
+
+@st.cache_resource(show_spinner=False)
+def get_encoder():
+    return load_encoder(os.path.join(ROOT, "outputs", "models", "all_races_cnn_encoder.pt"),
+                        len(all_drivers), config["model"]["embedding_dim"])
+
+
+def probability_bars(probs, pred):
+    rows = ""
+    for cls, p in sorted(probs.items(), key=lambda kv: kv[1], reverse=True):
+        c = DRIVER_COLORS.get(cls, "#888")
+        lead = cls == pred
+        rows += (
+            f"<div class='pbar-row'>"
+            f"<div class='pbar-head'>"
+            f"<span style='color:{c};font-weight:{700 if lead else 400};'>"
+            f"{cls} — {DRIVER_NAMES.get(cls, cls)}</span>"
+            f"<span style='color:{TEXT_DIM};font-variant-numeric:tabular-nums;'>"
+            f"{p*100:.1f}%</span></div>"
+            f"<div class='pbar-track'><div class='pbar-fill' style='background:{c};"
+            f"width:{max(p*100, 0.6):.1f}%;opacity:{1 if lead else 0.35};'></div></div>"
+            f"</div>"
+        )
+    st.markdown(f"<div class='panel'>{rows}</div>", unsafe_allow_html=True)
+
+
 # ─────────────────────────────────────────────
 # Small render helpers
 # ─────────────────────────────────────────────
@@ -709,8 +761,8 @@ metric_card(cols[4], "#3b82f6", "Laps analysed",
 
 st.markdown("<div style='height:1.8rem'></div>", unsafe_allow_html=True)
 
-tab_overview, tab_blind, tab_telemetry, tab_model = st.tabs(
-    ["Fingerprints", "Blind test", "Telemetry & audio", "Model"]
+tab_overview, tab_blind, tab_corners, tab_upload, tab_telemetry, tab_model = st.tabs(
+    ["Fingerprints", "Blind test", "Corners", "Your lap", "Telemetry & audio", "Model"]
 )
 
 # ═════════════════════════════════════════════
@@ -843,22 +895,7 @@ with tab_blind:
 
         with bars:
             slabel("Out-of-fold confidence")
-            rows = ""
-            for cls, p in sorted(probs.items(), key=lambda kv: kv[1], reverse=True):
-                c = DRIVER_COLORS.get(cls, "#888")
-                lead = cls == pred
-                rows += (
-                    f"<div class='pbar-row'>"
-                    f"<div class='pbar-head'>"
-                    f"<span style='color:{c};font-weight:{700 if lead else 400};'>"
-                    f"{cls} — {DRIVER_NAMES.get(cls, cls)}</span>"
-                    f"<span style='color:{TEXT_DIM};font-variant-numeric:tabular-nums;'>"
-                    f"{p*100:.1f}%</span></div>"
-                    f"<div class='pbar-track'><div class='pbar-fill' style='background:{c};"
-                    f"width:{max(p*100, 0.6):.1f}%;opacity:{1 if lead else 0.35};'></div></div>"
-                    f"</div>"
-                )
-            st.markdown(f"<div class='panel'>{rows}</div>", unsafe_allow_html=True)
+            probability_bars(probs, pred)
 
         with st.expander("Audit this prediction — the exact inputs and raw trace"):
             match = features_df[
@@ -895,7 +932,98 @@ with tab_blind:
                                 "this environment.</div>", unsafe_allow_html=True)
 
 # ═════════════════════════════════════════════
-# TAB 3 — Telemetry & audio
+# TAB 3 — Corners
+# ═════════════════════════════════════════════
+with tab_corners:
+    if D["corners"] is None or D["traces"] is None:
+        st.markdown("<div class='empty'>Run <code>python src/features/corners.py</code> "
+                    "to score the corners.</div>", unsafe_allow_html=True)
+    else:
+        st.markdown(
+            "<div class='intro'>How well one corner identifies the driver, using only the "
+            "150 metres either side of it. Each model trains on one season and is tested "
+            "on the other. Guessing would score 16.7%.</div>",
+            unsafe_allow_html=True,
+        )
+        corners = D["corners"]
+        circuit = st.selectbox("Circuit", options=list(corners["circuit"].unique()),
+                               index=list(corners["circuit"].unique()).index("Suzuka"))
+        sub = corners[corners["circuit"] == circuit]
+        st.plotly_chart(make_corner_map(D["traces"][D["traces"]["circuit"] == circuit], sub),
+                        width="stretch", config={"displayModeBar": False})
+
+        table = sub.sort_values("accuracy", ascending=False)
+        body = "".join(
+            f"<tr><td>{r.corner}</td><td>{r.apex_m} m</td><td>{r.median_min_speed:.0f} km/h</td>"
+            f"<td>{max(all_drivers, key=lambda d: getattr(r, d))}</td><td>{r.accuracy*100:.0f}%</td></tr>"
+            for r in table.itertuples())
+        st.markdown("<table class='kv'><tr><td>Corner</td><td>Distance</td><td>Minimum speed</td>"
+                    f"<td>Easiest driver to spot</td><td>Accuracy</td></tr>{body}</table>"
+                    "<div class='note'>Corners are numbered by the dips in the speed trace, so "
+                    "the numbers do not match the official ones.</div>", unsafe_allow_html=True)
+
+# ═════════════════════════════════════════════
+# TAB 4 — Your lap
+# ═════════════════════════════════════════════
+with tab_upload:
+    st.markdown(
+        "<div class='intro'>Upload a lap from a sim or a data logger and see which of the "
+        "six drivers it looks most like. The CSV needs one row per sample with "
+        "<b>speed</b>, <b>throttle</b>, <b>brake</b> and <b>gear</b>. A <b>time</b> column "
+        "is recommended, and a <b>lap</b> column lets you pick a lap. The model only knows "
+        "race laps from 2023&ndash;24 F1 cars, so treat a sim result as a bit of fun.</div>",
+        unsafe_allow_html=True,
+    )
+    ucol, scol = st.columns([2.2, 1], gap="large")
+    upload = ucol.file_uploader("Telemetry CSV", type="csv")
+    unit = scol.selectbox("Speed unit", options=list(SPEED_TO_KMH))
+
+    sample = next((r[d] for r in raw.values() for d in r if not r[d].empty), None)
+    if sample is not None:
+        example = sample[sample["LapNumber"] == sample["LapNumber"].iloc[0]]
+        seconds = example["SessionTime"].dt.total_seconds()
+        example = pd.DataFrame({
+            "Time": (seconds - seconds.iloc[0]).round(3), "Speed": example["Speed"].round(1),
+            "Throttle": example["Throttle"].round(1), "Brake": example["Brake"],
+            "Gear": example["nGear"],
+        })
+        scol.download_button("Download an example", example.to_csv(index=False),
+                             "example_lap.csv", "text/csv", width="stretch")
+
+    if upload is not None:
+        try:
+            table = pd.read_csv(upload)
+            named = rename_columns(table)
+            lap_choice = None
+            if "Lap" in named.columns:
+                lap_choice = ucol.selectbox("Lap in file", options=sorted(named["Lap"].dropna().unique()))
+            user_lap = read_lap(table, unit, lap_choice)
+            probs, closeness = match_lap(user_lap, get_encoder(), D["embed_df"], sorted(all_drivers))
+        except LapError as exc:
+            st.warning(str(exc))
+        except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError):
+            st.warning("That file could not be read as a CSV.")
+        else:
+            best = max(probs, key=probs.get)
+            card, bars = st.columns([1, 1.7], gap="large")
+            with card:
+                color = DRIVER_COLORS.get(best, TEXT)
+                fit_text = ("This lap is unlike the F1 laps the model knows, so the match "
+                            "means little." if closeness < 0.05 else
+                            "This lap is in the range of the F1 laps the model knows.")
+                st.markdown(
+                    f"<div class='vcard' style='border-left:3px solid {color};'>"
+                    f"<div class='vcard-kicker'>Closest match</div>"
+                    f"<div class='vcard-code' style='color:{color};'>{best}</div>"
+                    f"<div class='vcard-name'>{DRIVER_NAMES.get(best, best)}</div>"
+                    f"<div class='verdict-sub' style='margin-top:1rem;'>{fit_text}</div></div>",
+                    unsafe_allow_html=True)
+            with bars:
+                slabel("Model confidence")
+                probability_bars(probs, best)
+
+# ═════════════════════════════════════════════
+# TAB 5 — Telemetry & audio
 # ═════════════════════════════════════════════
 with tab_telemetry:
     st.markdown(
@@ -990,7 +1118,7 @@ with tab_telemetry:
                           "compare two laps by ear.</div>", unsafe_allow_html=True)
 
 # ═════════════════════════════════════════════
-# TAB 4 — Model
+# TAB 6 — Model
 # ═════════════════════════════════════════════
 with tab_model:
     st.markdown(

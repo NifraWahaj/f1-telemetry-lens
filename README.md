@@ -43,7 +43,7 @@ Every driver has a signature in how they brake, use the throttle, and shift gear
 
 ## Dashboard
 
-The app has four tabs with no sidebar, and each control sits next to the chart it changes. Headline metrics are **computed at load time from the pipeline outputs** rather than hardcoded, so they update whenever the models are retrained.
+The app has six tabs with no sidebar, and each control sits next to the chart it changes. Headline metrics are **computed at load time from the pipeline outputs** rather than hardcoded, so they update whenever the models are retrained.
 
 <table>
 <tr>
@@ -66,6 +66,8 @@ The app has four tabs with no sidebar, and each control sits next to the chart i
 </td>
 </tr>
 </table>
+
+**Corners** shows how well each corner identifies a driver. **Your lap** takes a CSV with speed, throttle, brake and gear, and finds the closest of the six drivers. It also says when the lap looks nothing like the F1 laps the model was trained on, which is likely for sim data.
 
 ---
 
@@ -119,6 +121,20 @@ The CNN never sees engineered features. It receives four raw channels resampled 
 | **All laps** | **93.9%** | **91.8%** |
 
 The **SupCon loss** pulls same-driver laps together and pushes other drivers' laps apart. It looked better than cross-entropy under the old split, but that advantage does not hold here. The two are close, results vary a lot by circuit, and each was trained with a single seed. Monza and Silverstone are the weak spots for both.
+
+### 4. Some corners say more than others
+
+[`corners.py`](src/features/corners.py) scores each corner alone. It uses the 150 metres either side of the apex, trains on one season and identifies the driver in the other. Guessing would score 16.7%.
+
+| Corner | Distance into the lap | Accuracy |
+|---|:---:|:---:|
+| Suzuka, end of the esses | 1,569 m | 59% |
+| Monza, Ascari | 3,912 m | 55% |
+| Monaco, chicane after the tunnel | 2,079 m | 51% |
+| Suzuka, hairpin | 2,896 m | 50% |
+| Suzuka, Degner | 2,446 m | 48% |
+
+Suzuka gives drivers away most: five of its six detected corners score 39% or more. This test uses the same circuit in both seasons, so its scores cannot be compared with the unseen-circuit results above. The Corners tab shows every circuit.
 
 ---
 
@@ -179,7 +195,7 @@ flowchart LR
 - [ ] **Teammate study:** VER vs. PÉR, HAM vs. RUS, NOR vs. PIA in identical machinery, to separate driver style from the car
 - [x] **Leave-one-circuit-out test split** for the CNNs, separate from checkpoint selection
 - [ ] **Cross-team stability:** does the fingerprint follow a driver who changes teams (e.g. HAM 2025, SAI 2025)?
-- [ ] **Corner-level fingerprints:** which corners reveal the most about a driver
+- [x] **Corner-level fingerprints:** which corners reveal the most about a driver
 - [ ] **Anomaly detection:** flag laps that are out of distribution for a driver (damage, tyre drop-off, safety car)
 
 ---
@@ -206,6 +222,7 @@ python src/features/engineer.py           # per-lap style features
 python src/models/baseline.py             # XGBoost: stratified + leave-one-circuit-out
 python src/models/cnn_encoder.py          # 1D-CNN (cross-entropy): 6 folds, final encoder, UMAP
 python src/models/contrastive_encoder.py  # 1D-CNN (SupCon) variant
+python src/features/corners.py            # score each corner on its own
 python src/viz/make_figures.py            # regenerate README figures
 pytest tests                              # split and resampling checks (pip install -r requirements-dev.txt)
 ```
@@ -218,10 +235,12 @@ Exploratory analysis lives in [`notebooks/`](notebooks/) (data exploration → f
 
 ```
 f1-telemetry-lens/
-├── app/streamlit_app.py          # 4-tab dashboard, blind test, sonifier
+├── app/streamlit_app.py          # dashboard, blind test, sonifier
+├── app/lap_upload.py             # reads an uploaded lap and matches it to a driver
 ├── src/
 │   ├── data/fetch_telemetry.py   # FastF1 ingestion, lap filtering, parquet cache
 │   ├── features/engineer.py      # 9 driving-style features
+│   ├── features/corners.py       # how well each corner identifies a driver
 │   ├── models/
 │   │   ├── baseline.py           # XGBoost + dual CV scheme
 │   │   ├── splits.py             # leave-one-circuit-out folds
