@@ -7,10 +7,10 @@
 [![Live Demo](https://img.shields.io/badge/Live_Demo-f1--telemetry--lens.streamlit.app-e10600?style=for-the-badge&logo=streamlit&logoColor=white)](https://f1-telemetry-lens.streamlit.app/)
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)
-![PyTorch](https://img.shields.io/badge/PyTorch-2.6-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)
-![XGBoost](https://img.shields.io/badge/XGBoost-2.1-f97316?style=flat-square)
-![scikit-learn](https://img.shields.io/badge/scikit--learn-1.5-F7931E?style=flat-square&logo=scikitlearn&logoColor=white)
-![Streamlit](https://img.shields.io/badge/Streamlit-1.49-FF4B4B?style=flat-square&logo=streamlit&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-2.16-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)
+![XGBoost](https://img.shields.io/badge/XGBoost-3.5-f97316?style=flat-square)
+![scikit-learn](https://img.shields.io/badge/scikit--learn-1.10-F7931E?style=flat-square&logo=scikitlearn&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-1.69-FF4B4B?style=flat-square&logo=streamlit&logoColor=white)
 ![FastF1](https://img.shields.io/badge/data-FastF1-a78bfa?style=flat-square)
 
 <br>
@@ -48,7 +48,7 @@ The app has four tabs with no sidebar, and each control sits next to the chart i
 <table>
 <tr>
 <td width="50%" valign="top">
-<b>Blind test</b>: draw a random lap and see whether the model identifies the driver. Each prediction is a true <b>out-of-fold</b> prediction, so the model never trained on that lap. An audit panel shows the exact feature vector and telemetry trace.
+<b>Blind test</b>: draw a random lap and see whether the CNN or XGBoost identifies the driver. Each prediction is a true <b>out-of-fold</b> prediction, so the model never trained on that lap. An audit panel shows the exact feature vector and telemetry trace.
 <br><br>
 <img src="outputs/figures/screenshot_dashboard_02.png" alt="Blind identification">
 </td>
@@ -198,16 +198,16 @@ streamlit run app/streamlit_app.py      # dashboard runs on the committed artefa
 <details>
 <summary><b>Reproduce the full pipeline</b></summary>
 
-Drivers and races are set in [`config.yaml`](config.yaml). Any FastF1-supported driver and season from 2018 onward works, and every stage loops over the full race list.
+Drivers and races are set in [`config.yaml`](config.yaml). Any FastF1-supported driver and season from 2018 onward works, and every stage loops over the full race list. The F1 timing feed now asks for an F1 account, so to download new races set `F1_USERNAME` and `F1_PASSWORD` as described in the FastF1 docs.
 
 ```bash
-python src/data/fetch_telemetry.py        # download + cache telemetry (~200 MB, first run only)
+python src/data/fetch_telemetry.py        # only to rebuild data/processed, which is already in the repo
 python src/features/engineer.py           # per-lap style features
 python src/models/baseline.py             # XGBoost: stratified + leave-one-circuit-out
 python src/models/cnn_encoder.py          # 1D-CNN (cross-entropy): 6 folds, final encoder, UMAP
 python src/models/contrastive_encoder.py  # 1D-CNN (SupCon) variant
 python src/viz/make_figures.py            # regenerate README figures
-pytest tests                              # split and resampling checks (pip install pytest)
+pytest tests                              # split and resampling checks (pip install -r requirements-dev.txt)
 ```
 
 Exploratory analysis lives in [`notebooks/`](notebooks/) (data exploration → features → baseline + SHAP → embeddings).
@@ -228,7 +228,7 @@ f1-telemetry-lens/
 │   │   ├── cnn_encoder.py        # 1D-CNN, cross-entropy
 │   │   └── contrastive_encoder.py# 1D-CNN, SupCon loss
 │   └── viz/make_figures.py       # README figures from saved artefacts
-├── tests/                        # split and resampling tests
+├── tests/                        # feature, split and resampling tests
 ├── notebooks/                    # EDA and analysis
 ├── data/features/                # features, OOF predictions, embeddings, UMAP coords
 ├── outputs/{models,figures}/     # trained models and figures

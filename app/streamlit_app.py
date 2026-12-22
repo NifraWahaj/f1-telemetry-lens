@@ -10,7 +10,6 @@ Run from project root:
 import os
 import sys
 
-import joblib
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -322,7 +321,6 @@ def load_all_data():
     tag           = "all_races"
     features_dir  = os.path.join(ROOT, config["data"]["features_dir"])
     processed_dir = os.path.join(ROOT, config["data"]["processed_dir"])
-    models_dir    = os.path.join(ROOT, "outputs", "models")
 
     def opt_csv(name):
         path = os.path.join(features_dir, name)
@@ -334,11 +332,19 @@ def load_all_data():
         umap_df     = pd.read_csv(os.path.join(features_dir, f"{tag}_umap_coords.csv")),
         history_df  = pd.read_csv(os.path.join(features_dir, f"{tag}_cnn_history.csv")),
         fi_df       = pd.read_csv(os.path.join(features_dir, f"{tag}_feature_importance.csv")),
-        xgb_le      = joblib.load(os.path.join(models_dir, f"{tag}_label_encoder.pkl")),
         oof_df      = opt_csv(f"{tag}_oof_predictions.csv"),
         cnn_folds   = opt_csv(f"{tag}_cnn_folds.csv"),
         sup_folds   = opt_csv(f"{tag}_contrastive_folds.csv"),
     )
+
+    cnn_oof = opt_csv(f"{tag}_cnn_oof_predictions.csv")
+    if bundle["oof_df"] is not None and cnn_oof is not None:
+        cnn_oof[["Season", "Race"]] = cnn_oof["Race"].str.split("_", n=1, expand=True)
+        cnn_oof["Season"] = cnn_oof["Season"].astype(int)
+        cnn_oof = cnn_oof.rename(columns=lambda c: f"oof_{c}_cnn" if c == "pred"
+                                 else c.replace("prob_", "oof_prob_cnn_"))
+        bundle["oof_df"] = bundle["oof_df"].merge(
+            cnn_oof, on=["Driver", "Season", "Race", "LapNumber"], how="left", validate="1:1")
 
     # Raw telemetry keyed by race tag then driver. Loaded for every configured
     # race so the blind test can show the exact lap it scored, and the explorer
@@ -655,7 +661,6 @@ features_df = D["features_df"]
 umap_df     = D["umap_df"]
 history_df  = D["history_df"]
 fi_df       = D["fi_df"]
-xgb_le      = D["xgb_le"]
 oof_df      = D["oof_df"]
 raw         = D["raw"]
 
@@ -789,41 +794,31 @@ with tab_blind:
 
         ctrl_left, ctrl_right = st.columns([2.2, 1], gap="large")
         with ctrl_left:
+            modes = {
+                "CNN, unseen circuit": ("cnn", metrics.get("cnn_acc")),
+                "XGBoost, unseen circuit": ("crosscircuit", metrics.get("cross")),
+                "XGBoost, same circuit": ("intrack", metrics.get("intrack")),
+            }
+            modes = {k: v for k, v in modes.items() if f"oof_pred_{v[0]}" in oof_df.columns}
             mode = st.radio(
-                "Evaluation split",
-                options=["Same circuit", "Held-out circuit"],
-                horizontal=True,
-                captions=[
-                    f"Stratified 5-fold — {metrics.get('intrack', 0)*100:.1f}% overall",
-                    f"Leave-one-circuit-out — {metrics.get('cross', 0)*100:.1f}% overall",
-                ],
+                "Model and split", options=list(modes), horizontal=True,
+                captions=[f"{acc*100:.1f}% overall" if acc else "" for _, acc in modes.values()],
             )
         with ctrl_right:
             st.markdown("<div style='height:1.85rem'></div>", unsafe_allow_html=True)
             draw = st.button("Draw a random lap", width="stretch", type="primary")
 
-        cross = mode == "Held-out circuit"
-        pred_col = "oof_pred_crosscircuit" if cross else "oof_pred_intrack"
-        prob_pre = "oof_prob_crosscircuit" if cross else "oof_prob_intrack"
+        suffix = modes[mode][0]
 
-        missing_split = pred_col not in oof_df.columns
-        if missing_split:
-            st.markdown(
-                "<div class='empty'>This split is not present in the prediction file. "
-                "Re-run <code>baseline.py</code> with data from five or more "
-                "races.</div>", unsafe_allow_html=True)
-
-    if oof_df is not None and not missing_split:
         # Draw one on first visit so the tab is never empty.
         if draw or "blind_idx" not in st.session_state:
             st.session_state["blind_idx"] = int(oof_df.sample(1).index[0])
 
         lap = oof_df.loc[st.session_state["blind_idx"]]
         truth = lap["Driver"]
-        pred  = lap[pred_col]
+        pred  = lap[f"oof_pred_{suffix}"]
         hit   = pred == truth
-        probs = {c: lap[f"{prob_pre}_{c}"] for c in xgb_le.classes_
-                 if f"{prob_pre}_{c}" in lap.index}
+        probs = {c: lap[f"oof_prob_{suffix}_{c}"] for c in all_drivers}
 
         tcolor = DRIVER_COLORS.get(truth, TEXT)
         vcolor = "#22c55e" if hit else ACCENT
@@ -874,7 +869,7 @@ with tab_blind:
             ]
             acol, bcol = st.columns([1, 1.5], gap="large")
             with acol:
-                slabel("The nine values fed to the model")
+                slabel("Summary features (XGBoost input)")
                 if match.empty:
                     st.markdown("<div class='empty'>Feature row not found — the "
                                 "features file looks out of sync with the prediction "
@@ -885,7 +880,7 @@ with tab_blind:
                                    for col, lbl in zip(FEATURE_COLS, FEATURE_LABELS))
                     st.markdown(f"<table class='kv'>{body}</table>", unsafe_allow_html=True)
             with bcol:
-                slabel("Raw telemetry for this lap")
+                slabel("Raw telemetry (CNN input)")
                 rtag = f"{int(lap['Season'])}_{lap['Race'].lower()}"
                 if rtag in raw and not raw[rtag][truth].empty:
                     fig = make_telemetry(raw[rtag], truth, float(lap["LapNumber"]), height=300)

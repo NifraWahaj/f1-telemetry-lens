@@ -59,6 +59,8 @@ RAW_TELEMETRY_CHANNELS = ["Throttle", "Brake", "Speed", "nGear", "RPM"]
 TELEMETRY_CHANNELS = ["Throttle", "Brake", "Speed", "nGear"]
 SEQ_LEN = 750  # every lap is resampled to this length
 DISCRETE_CHANNELS = {"Brake", "nGear"}
+# Fixed scaling so a single uploaded lap is treated like the training data
+CHANNEL_RANGE = {"Throttle": (0, 104), "Brake": (0, 1), "Speed": (0, 359), "nGear": (1, 8)}
 EPOCHS = 30
 
 
@@ -88,10 +90,20 @@ def resample(signal: np.ndarray, seq_len: int, discrete: bool = False) -> np.nda
     return np.interp(pos, np.arange(len(signal)), signal).astype(signal.dtype)
 
 
+def lap_to_array(lap_df: pd.DataFrame, seq_len: int = SEQ_LEN) -> np.ndarray:
+    """One lap of telemetry as a scaled (n_channels, seq_len) array."""
+    channels = []
+    for ch in TELEMETRY_CHANNELS:
+        lo, hi = CHANNEL_RANGE[ch]
+        signal = lap_df[ch].fillna(0).values.astype(np.float32)
+        channels.append(resample((signal - lo) / (hi - lo), seq_len, discrete=ch in DISCRETE_CHANNELS))
+    return np.stack(channels).astype(np.float32)
+
+
 def build_sequences(df: pd.DataFrame, seq_len: int) -> tuple:
     """
     For each (Driver, Race, LapNumber) group, extract the telemetry channels,
-    normalize each channel to [0, 1], and resample to seq_len.
+    scale each channel to [0, 1], and resample to seq_len.
 
     Returns:
         sequences: np.array of shape (n_laps, n_channels, seq_len)
@@ -105,13 +117,6 @@ def build_sequences(df: pd.DataFrame, seq_len: int) -> tuple:
     has_race = "Race" in df.columns and "Season" in df.columns
     group_cols = ["Driver", "Season", "Race", "LapNumber"] if has_race else ["Driver", "LapNumber"]
 
-    # Per-channel min/max for normalization (computed across all drivers/races)
-    channel_stats = {}
-    for ch in TELEMETRY_CHANNELS:
-        if ch in df.columns:
-            ch_vals = df[ch].astype(float)
-            channel_stats[ch] = (ch_vals.min(), ch_vals.max())
-
     for group_key, lap_df in df.groupby(group_cols):
         if len(lap_df) < 50:
             continue
@@ -120,24 +125,7 @@ def build_sequences(df: pd.DataFrame, seq_len: int) -> tuple:
         driver = vals["Driver"]
         race_id = f"{vals['Season']}_{vals['Race']}" if has_race else "unknown"
 
-        channels = []
-        for ch in TELEMETRY_CHANNELS:
-            if ch not in lap_df.columns:
-                channels.append(np.zeros(seq_len))
-                continue
-
-            signal = lap_df[ch].fillna(0).values.astype(np.float32)
-
-            # Normalize to [0, 1]
-            ch_min, ch_max = channel_stats[ch]
-            if ch_max > ch_min:
-                signal = (signal - ch_min) / (ch_max - ch_min)
-
-            signal = resample(signal, seq_len, discrete=ch in DISCRETE_CHANNELS)
-            channels.append(signal)
-
-        seq = np.stack(channels, axis=0)  # (n_channels, seq_len)
-        sequences.append(seq)
+        sequences.append(lap_to_array(lap_df, seq_len))
         labels.append(driver)
         lap_meta.append((driver, race_id, vals["LapNumber"]))
 
@@ -285,14 +273,14 @@ def fit(sequences, labels, train_idx, val_idx, n_classes, embedding_dim, device,
 
 
 def predict(model, sequences, device):
-    """Returns (embeddings, predicted class) for every sequence."""
-    embeddings, preds = [], []
+    """Returns (embeddings, class probabilities) for every sequence."""
+    embeddings, probs = [], []
     with torch.no_grad():
         for start in range(0, len(sequences), 256):
             emb = model.get_embedding(torch.tensor(sequences[start:start + 256]).to(device))
             embeddings.append(emb.cpu().numpy())
-            preds.append(model.classifier(emb).argmax(1).cpu().numpy())
-    return np.concatenate(embeddings), np.concatenate(preds)
+            probs.append(model.classifier(emb).softmax(1).cpu().numpy())
+    return np.concatenate(embeddings), np.concatenate(probs)
 
 
 def get_device():
@@ -330,13 +318,14 @@ def main():
     circuits = meta["Race"].map(circuit_of).values
 
     # Leave-one-circuit-out evaluation
-    oof_pred = np.empty(len(labels), dtype=int)
+    oof_prob = np.empty((len(labels), n_classes))
     folds, history = [], []
     for test, val, train_idx, val_idx, test_idx in circuit_folds(circuits):
         model, fold_history, best_epoch = fit(
             sequences, labels, train_idx, val_idx, n_classes, embedding_dim, device)
-        emb, pred = predict(model, sequences[test_idx], device)
-        oof_pred[test_idx] = pred
+        emb, prob = predict(model, sequences[test_idx], device)
+        pred = prob.argmax(1)
+        oof_prob[test_idx] = prob
         folds.append({
             "test_circuit": test, "val_circuit": val, "n_test": len(test_idx),
             "best_epoch": best_epoch,
@@ -349,11 +338,14 @@ def main():
               f"val {folds[-1]['val_acc']:.3f}  test {folds[-1]['test_acc']:.3f}", flush=True)
 
     folds = pd.DataFrame(folds)
+    oof_pred = oof_prob.argmax(1)
     print(f"\n[result] Held-out circuit accuracy: {(oof_pred == labels).mean():.4f}")
 
     folds.to_csv(os.path.join(features_dir, "all_races_cnn_folds.csv"), index=False)
     pd.DataFrame(history).to_csv(os.path.join(features_dir, "all_races_cnn_history.csv"), index=False)
-    meta.assign(pred=le.inverse_transform(oof_pred)).to_csv(
+    oof_df = meta.assign(pred=le.inverse_transform(oof_pred))
+    oof_df[[f"prob_{c}" for c in le.classes_]] = oof_prob.round(5)
+    oof_df.to_csv(
         os.path.join(features_dir, "all_races_cnn_oof_predictions.csv"), index=False)
 
     # Final encoder: all laps, for as long as the folds typically needed
