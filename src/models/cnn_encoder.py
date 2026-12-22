@@ -7,19 +7,25 @@ we train with cross-entropy on driver ID, then throw away the classifier
 head and keep only the encoder.
 
 Architecture:
-    Input: (batch, channels, seq_len)  — 5 channels, 750 timesteps
-        → Conv1d(5, 32, kernel=7) + BatchNorm + ReLU + MaxPool
+    Input: (batch, channels, seq_len)  — 4 channels, 750 timesteps
+        → Conv1d(4, 32, kernel=7) + BatchNorm + ReLU + MaxPool
         → Conv1d(32, 64, kernel=5) + BatchNorm + ReLU + MaxPool
         → Conv1d(64, 128, kernel=3) + BatchNorm + ReLU + MaxPool
         → GlobalAveragePool  →  (batch, 128)
         → Linear(128, 32)    →  embedding  (batch, 32)
         → Linear(32, n_classes)  →  logits for training
 
+Evaluation is leave-one-circuit-out: each fold trains on four circuits, picks
+its checkpoint on a fifth and is scored once on the sixth. The saved encoder
+is then trained on all laps.
+
 Usage:
     python src/models/cnn_encoder.py
 """
 
+import copy
 import os
+import joblib
 import yaml
 import numpy as np
 import pandas as pd
@@ -28,8 +34,9 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 from sklearn.preprocessing import LabelEncoder
-from sklearn.model_selection import train_test_split, GroupShuffleSplit
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import silhouette_score
+
+from splits import circuit_folds, circuit_of
 
 
 # ─────────────────────────────────────────────
@@ -50,7 +57,9 @@ RAW_TELEMETRY_CHANNELS = ["Throttle", "Brake", "Speed", "nGear", "RPM"]
 # and including it inflates cross-circuit accuracy from car fingerprinting
 # rather than genuine driver-style generalization. See README limitations.
 TELEMETRY_CHANNELS = ["Throttle", "Brake", "Speed", "nGear"]
-SEQ_LEN = 750  # pad/truncate all laps to this length
+SEQ_LEN = 750  # every lap is resampled to this length
+DISCRETE_CHANNELS = {"Brake", "nGear"}
+EPOCHS = 30
 
 
 def load_raw_telemetry(processed_dir: str, races: list, drivers: list) -> pd.DataFrame:
@@ -68,10 +77,21 @@ def load_raw_telemetry(processed_dir: str, races: list, drivers: list) -> pd.Dat
     return pd.concat(dfs, ignore_index=True)
 
 
+def resample(signal: np.ndarray, seq_len: int, discrete: bool = False) -> np.ndarray:
+    """
+    Stretch or squeeze a lap to seq_len samples so it always covers the whole
+    lap. Discrete channels take the nearest sample to avoid values like gear 3.5.
+    """
+    pos = np.linspace(0, len(signal) - 1, seq_len)
+    if discrete:
+        return signal[np.rint(pos).astype(int)]
+    return np.interp(pos, np.arange(len(signal)), signal).astype(signal.dtype)
+
+
 def build_sequences(df: pd.DataFrame, seq_len: int) -> tuple:
     """
     For each (Driver, Race, LapNumber) group, extract the telemetry channels,
-    normalize each channel to [0, 1], and pad/truncate to seq_len.
+    normalize each channel to [0, 1], and resample to seq_len.
 
     Returns:
         sequences: np.array of shape (n_laps, n_channels, seq_len)
@@ -113,12 +133,7 @@ def build_sequences(df: pd.DataFrame, seq_len: int) -> tuple:
             if ch_max > ch_min:
                 signal = (signal - ch_min) / (ch_max - ch_min)
 
-            # Pad or truncate to seq_len
-            if len(signal) >= seq_len:
-                signal = signal[:seq_len]
-            else:
-                signal = np.pad(signal, (0, seq_len - len(signal)), mode='edge')
-
+            signal = resample(signal, seq_len, discrete=ch in DISCRETE_CHANNELS)
             channels.append(signal)
 
         seq = np.stack(channels, axis=0)  # (n_channels, seq_len)
@@ -232,160 +247,133 @@ def evaluate(model, loader, criterion, device):
     return total_loss / total, total_correct / total
 
 
+def fit(sequences, labels, train_idx, val_idx, n_classes, embedding_dim, device, epochs=EPOCHS):
+    """
+    Train one encoder. With val_idx, returns the checkpoint with the best
+    validation accuracy; without it, returns the weights after the last epoch.
+    """
+    model = DriverEncoder(sequences.shape[1], SEQ_LEN, embedding_dim, n_classes).to(device)
+    optimizer = optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=5, factor=0.5)
+    criterion = nn.CrossEntropyLoss()
+
+    train_loader = DataLoader(TelemetryDataset(sequences[train_idx], labels[train_idx]),
+                              batch_size=32, shuffle=True)
+    val_loader = None
+    if val_idx is not None:
+        val_loader = DataLoader(TelemetryDataset(sequences[val_idx], labels[val_idx]), batch_size=256)
+
+    history, best_acc, best_epoch, best_state = [], -1.0, epochs, None
+    for epoch in range(1, epochs + 1):
+        train_loss, train_acc = train(model, train_loader, optimizer, criterion, device)
+        row = {"epoch": epoch, "train_loss": train_loss, "train_acc": train_acc}
+        if val_loader is None:
+            scheduler.step(train_loss)
+        else:
+            val_loss, val_acc = evaluate(model, val_loader, criterion, device)
+            scheduler.step(val_loss)
+            row.update(val_loss=val_loss, val_acc=val_acc)
+            if val_acc > best_acc:
+                best_acc, best_epoch = val_acc, epoch
+                best_state = copy.deepcopy(model.state_dict())
+        history.append(row)
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    model.eval()
+    return model, history, best_epoch
+
+
+def predict(model, sequences, device):
+    """Returns (embeddings, predicted class) for every sequence."""
+    embeddings, preds = [], []
+    with torch.no_grad():
+        for start in range(0, len(sequences), 256):
+            emb = model.get_embedding(torch.tensor(sequences[start:start + 256]).to(device))
+            embeddings.append(emb.cpu().numpy())
+            preds.append(model.classifier(emb).argmax(1).cpu().numpy())
+    return np.concatenate(embeddings), np.concatenate(preds)
+
+
+def get_device():
+    return torch.device("mps" if torch.backends.mps.is_available()
+                        else "cuda" if torch.cuda.is_available()
+                        else "cpu")
+
+
+def lap_metadata(lap_meta) -> pd.DataFrame:
+    return pd.DataFrame(lap_meta, columns=["Driver", "Race", "LapNumber"])
+
+
 # ─────────────────────────────────────────────
 # Main
 # ─────────────────────────────────────────────
 
 def main():
     config = load_config()
-
-    race_tag      = "all_races"
-    processed_dir = config["data"]["processed_dir"]
-    races         = config["races"]
-    drivers       = config["drivers"]
     embedding_dim = config["model"]["embedding_dim"]
     seed          = config["model"]["random_seed"]
     models_dir    = os.path.join("outputs", "models")
     features_dir  = config["data"]["features_dir"]
+    os.makedirs(models_dir, exist_ok=True)
 
     torch.manual_seed(seed)
-    device = torch.device("mps" if torch.backends.mps.is_available()
-                          else "cuda" if torch.cuda.is_available()
-                          else "cpu")
+    device = get_device()
     print(f"[device] Using: {device}")
 
-    # Load and prepare data
-    print("\n[data] Loading telemetry across all configured races...")
-    df = load_raw_telemetry(processed_dir, races, drivers)
+    df = load_raw_telemetry(config["data"]["processed_dir"], config["races"], config["drivers"])
     sequences, labels_str, lap_meta = build_sequences(df, SEQ_LEN)
-
     le = LabelEncoder()
     labels = le.fit_transform(labels_str)
-    n_classes  = len(le.classes_)
-    n_channels = sequences.shape[1]
-    race_ids   = np.array([m[1] for m in lap_meta])
+    n_classes = len(le.classes_)
+    meta = lap_metadata(lap_meta)
+    circuits = meta["Race"].map(circuit_of).values
 
-    print(f"[data] Classes: {list(le.classes_)}  |  n_channels: {n_channels}  |  seq_len: {SEQ_LEN}")
-
-    # Train/val split — held out by RACE (group split), not random.
-    # This tests whether embeddings generalize to unseen circuits rather
-    # than just memorizing this-track patterns.
-    idx = np.arange(len(sequences))
-    n_races = len(set(race_ids))
-    if n_races >= 5:
-        gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=seed)
-        train_idx, val_idx = next(gss.split(idx, labels, groups=race_ids))
-        print(f"[split] Group split by race — held-out races: {sorted(set(race_ids[val_idx]))}")
-    else:
-        train_idx, val_idx = train_test_split(
-            idx, test_size=0.2, stratify=labels, random_state=seed
-        )
-
-    train_ds = TelemetryDataset(sequences[train_idx], labels[train_idx])
-    val_ds   = TelemetryDataset(sequences[val_idx],   labels[val_idx])
-
-    train_loader = DataLoader(train_ds, batch_size=32, shuffle=True)
-    val_loader   = DataLoader(val_ds,   batch_size=32, shuffle=False)
-
-    print(f"[split] Train: {len(train_ds)}  |  Val: {len(val_ds)}")
-
-    # Model
-    model = DriverEncoder(
-        n_channels=n_channels,
-        seq_len=SEQ_LEN,
-        embedding_dim=embedding_dim,
-        n_classes=n_classes,
-    ).to(device)
-
-    total_params = sum(p.numel() for p in model.parameters())
-    print(f"[model] Parameters: {total_params:,}")
-
-    optimizer = optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=5, factor=0.5)
-    criterion = nn.CrossEntropyLoss()
-
-    # Training loop
-    print("\n[train] Starting training...")
-    best_val_acc = 0.0
-    best_epoch   = 0
-    patience_counter = 0
-    EPOCHS = 60
-    EARLY_STOP_PATIENCE = 15
-
-    history = []
-
-    for epoch in range(1, EPOCHS + 1):
-        train_loss, train_acc = train(model, train_loader, optimizer, criterion, device)
-        val_loss,   val_acc   = evaluate(model, val_loader, criterion, device)
-        scheduler.step(val_loss)
-
-        history.append({
-            "epoch": epoch,
-            "train_loss": train_loss, "train_acc": train_acc,
-            "val_loss":   val_loss,   "val_acc":   val_acc,
+    # Leave-one-circuit-out evaluation
+    oof_pred = np.empty(len(labels), dtype=int)
+    folds, history = [], []
+    for test, val, train_idx, val_idx, test_idx in circuit_folds(circuits):
+        model, fold_history, best_epoch = fit(
+            sequences, labels, train_idx, val_idx, n_classes, embedding_dim, device)
+        emb, pred = predict(model, sequences[test_idx], device)
+        oof_pred[test_idx] = pred
+        folds.append({
+            "test_circuit": test, "val_circuit": val, "n_test": len(test_idx),
+            "best_epoch": best_epoch,
+            "val_acc": max(h["val_acc"] for h in fold_history),
+            "test_acc": (pred == labels[test_idx]).mean(),
+            "test_silhouette": silhouette_score(emb, labels[test_idx]),
         })
+        history += [{"test_circuit": test, **h} for h in fold_history]
+        print(f"[fold] test {test:<12} val {val:<12} epoch {best_epoch:2d}  "
+              f"val {folds[-1]['val_acc']:.3f}  test {folds[-1]['test_acc']:.3f}", flush=True)
 
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
-            best_epoch   = epoch
-            patience_counter = 0
-            # Save best model
-            os.makedirs(models_dir, exist_ok=True)
-            torch.save(model.state_dict(),
-                       os.path.join(models_dir, f"{race_tag}_cnn_encoder.pt"))
-        else:
-            patience_counter += 1
+    folds = pd.DataFrame(folds)
+    print(f"\n[result] Held-out circuit accuracy: {(oof_pred == labels).mean():.4f}")
 
-        if epoch % 10 == 0 or epoch == 1:
-            print(f"  Epoch {epoch:3d} | "
-                  f"train loss {train_loss:.4f}  acc {train_acc*100:.1f}% | "
-                  f"val loss {val_loss:.4f}  acc {val_acc*100:.1f}%")
+    folds.to_csv(os.path.join(features_dir, "all_races_cnn_folds.csv"), index=False)
+    pd.DataFrame(history).to_csv(os.path.join(features_dir, "all_races_cnn_history.csv"), index=False)
+    meta.assign(pred=le.inverse_transform(oof_pred)).to_csv(
+        os.path.join(features_dir, "all_races_cnn_oof_predictions.csv"), index=False)
 
-        if patience_counter >= EARLY_STOP_PATIENCE:
-            print(f"\n[early stop] No improvement for {EARLY_STOP_PATIENCE} epochs. Stopping.")
-            break
+    # Final encoder: all laps, for as long as the folds typically needed
+    epochs = int(folds["best_epoch"].median())
+    print(f"\n[train] Fitting final encoder on all laps for {epochs} epochs...")
+    model, _, _ = fit(sequences, labels, np.arange(len(labels)), None,
+                      n_classes, embedding_dim, device, epochs=epochs)
+    torch.save(model.state_dict(), os.path.join(models_dir, "all_races_cnn_encoder.pt"))
+    joblib.dump(le, os.path.join(models_dir, "all_races_cnn_label_encoder.pkl"))
 
-    print(f"\n[best] Val accuracy: {best_val_acc*100:.1f}%  at epoch {best_epoch}")
-
-    # Save training history
-    history_df = pd.DataFrame(history)
-    history_path = os.path.join(features_dir, f"{race_tag}_cnn_history.csv")
-    history_df.to_csv(history_path, index=False)
-    print(f"[saved] Training history → {history_path}")
-
-    # Extract embeddings for ALL laps using best model
-    print("\n[embed] Extracting embeddings from best model...")
-    model.load_state_dict(
-        torch.load(os.path.join(models_dir, f"{race_tag}_cnn_encoder.pt"),
-                   map_location=device)
-    )
-    model.eval()
-
-    all_embeddings = []
-    full_ds    = TelemetryDataset(sequences, labels)
-    full_loader = DataLoader(full_ds, batch_size=32, shuffle=False)
-
-    with torch.no_grad():
-        for X_batch, _ in full_loader:
-            emb = model.get_embedding(X_batch.to(device))
-            all_embeddings.append(emb.cpu().numpy())
-
-    embeddings = np.vstack(all_embeddings)
-    print(f"[embed] Embeddings shape: {embeddings.shape}")
-
-    # Save embeddings with metadata
+    embeddings, _ = predict(model, sequences, device)
     embed_df = pd.DataFrame(embeddings, columns=[f"dim_{i}" for i in range(embedding_dim)])
-    embed_df["Driver"]    = labels_str
-    embed_df["Race"]      = [m[1] for m in lap_meta]
-    embed_df["LapNumber"] = [m[2] for m in lap_meta]
-    embed_path = os.path.join(features_dir, f"{race_tag}_embeddings.csv")
-    embed_df.to_csv(embed_path, index=False)
-    print(f"[saved] Embeddings → {embed_path}")
+    pd.concat([embed_df, meta], axis=1).to_csv(
+        os.path.join(features_dir, "all_races_embeddings.csv"), index=False)
 
-    # Save label encoder
-    import joblib
-    joblib.dump(le, os.path.join(models_dir, f"{race_tag}_cnn_label_encoder.pkl"))
-    print(f"[saved] LabelEncoder → {models_dir}")
+    import umap  # slow to import, only needed here
+    coords = umap.UMAP(n_neighbors=15, min_dist=0.1, random_state=seed).fit_transform(embeddings)
+    meta.assign(umap_x=coords[:, 0], umap_y=coords[:, 1]).to_csv(
+        os.path.join(features_dir, "all_races_umap_coords.csv"), index=False)
+    print("[saved] Model, embeddings and UMAP coordinates")
 
 
 if __name__ == "__main__":
