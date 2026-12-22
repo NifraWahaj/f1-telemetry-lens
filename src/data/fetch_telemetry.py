@@ -47,7 +47,7 @@ def get_driver_telemetry(
 
     channels: which telemetry signals to keep (defined in config.yaml)
     """
-    laps = session.laps.pick_driver(driver)
+    laps = session.laps.pick_drivers(driver)
 
     # Filter out in/out laps and laps with missing telemetry
     laps = laps.pick_quicklaps(threshold=1.07)  # within 107% of fastest lap

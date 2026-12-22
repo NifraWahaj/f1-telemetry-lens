@@ -94,7 +94,6 @@ def train_and_evaluate(X, y, le, groups=None, random_seed: int = 42):
         learning_rate=0.05,
         subsample=0.8,
         colsample_bytree=0.8,
-        use_label_encoder=False,
         eval_metric="mlogloss",
         random_state=random_seed,
         n_jobs=-1,

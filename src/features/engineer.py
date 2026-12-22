@@ -171,7 +171,7 @@ def extract_lap_features(df: pd.DataFrame) -> pd.DataFrame:
             try:
                 row[feat_name] = feat_fn(lap_df)
             except Exception as e:
-                print(f"  [warn] {driver} lap {lap_num} — {feat_name} failed: {e}")
+                print(f"  [warn] {group_vals['Driver']} lap {group_vals['LapNumber']} — {feat_name} failed: {e}")
                 row[feat_name] = np.nan
 
         rows.append(row)
