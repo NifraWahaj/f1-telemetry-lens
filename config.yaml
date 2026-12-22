@@ -35,3 +35,23 @@ telemetry_channels:
 model:
   embedding_dim: 32
   random_seed: 42
+
+# Extra data for the teammate and team-change studies (fetch_openf1.py)
+openf1:
+  dir: "data/openf1"
+  seasons: [2023, 2024, 2025]
+  circuits:                # race name -> OpenF1 circuit_short_name
+    Bahrain: "Sakhir"
+    Monaco: "Monte Carlo"
+    Silverstone: "Silverstone"
+    Monza: "Monza"
+    Singapore: "Singapore"
+    Suzuka: "Suzuka"
+  drivers: {VER: 1, PER: 11, HAM: 44, RUS: 63, LEC: 16, SAI: 55, NOR: 4, PIA: 81, ALO: 14, STR: 18}
+
+teammates:                 # same car in 2023 and 2024
+  - [VER, PER]
+  - [HAM, RUS]
+  - [LEC, SAI]
+  - [NOR, PIA]
+  - [ALO, STR]
