@@ -18,7 +18,6 @@ import streamlit as st
 import yaml
 from plotly.subplots import make_subplots
 from scipy.signal import sawtooth
-from sklearn.metrics import silhouette_score
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -337,8 +336,8 @@ def load_all_data():
         fi_df       = pd.read_csv(os.path.join(features_dir, f"{tag}_feature_importance.csv")),
         xgb_le      = joblib.load(os.path.join(models_dir, f"{tag}_label_encoder.pkl")),
         oof_df      = opt_csv(f"{tag}_oof_predictions.csv"),
-        embed_df    = opt_csv(f"{tag}_embeddings.csv"),
-        contrast_df = opt_csv(f"{tag}_contrastive_embeddings.csv"),
+        cnn_folds   = opt_csv(f"{tag}_cnn_folds.csv"),
+        sup_folds   = opt_csv(f"{tag}_contrastive_folds.csv"),
     )
 
     # Raw telemetry keyed by race tag then driver. Loaded for every configured
@@ -356,8 +355,13 @@ def load_all_data():
     return bundle
 
 
+def fold_mean(folds, col):
+    """Average a per-fold metric, weighted by how many laps each test circuit has."""
+    return float(np.average(folds[col], weights=folds["n_test"]))
+
+
 @st.cache_data(show_spinner=False)
-def compute_headline_metrics(oof_df, embed_df):
+def compute_headline_metrics(oof_df, cnn_folds, sup_folds):
     """
     Derive the headline numbers from the saved artefacts rather than
     hardcoding them, so they can never drift out of sync with a re-run
@@ -370,22 +374,11 @@ def compute_headline_metrics(oof_df, embed_df):
             out["intrack"] = float((oof_df["oof_pred_intrack"] == truth).mean())
         if "oof_pred_crosscircuit" in oof_df.columns:
             out["cross"] = float((oof_df["oof_pred_crosscircuit"] == truth).mean())
-    if embed_df is not None:
-        dims = [c for c in embed_df.columns if c.startswith("dim_")]
-        if dims:
-            out["silhouette"] = float(silhouette_score(embed_df[dims].values,
-                                                       embed_df["Driver"].values))
+    for name, folds in [("cnn", cnn_folds), ("sup", sup_folds)]:
+        if folds is not None:
+            out[f"{name}_acc"] = fold_mean(folds, "test_acc")
+            out[f"{name}_silhouette"] = fold_mean(folds, "test_silhouette")
     return out
-
-
-@st.cache_data(show_spinner=False)
-def compute_silhouette(df):
-    if df is None:
-        return None
-    dims = [c for c in df.columns if c.startswith("dim_")]
-    if not dims:
-        return None
-    return float(silhouette_score(df[dims].values, df["Driver"].values, metric="cosine"))
 
 
 # ─────────────────────────────────────────────
@@ -536,6 +529,7 @@ def make_feature_importance(fi_df):
 
 
 def make_training_curve(history_df):
+    history_df = history_df.groupby("epoch", as_index=False)[["train_acc", "val_acc"]].mean()
     fig = go.Figure()
     fig.add_trace(go.Scatter(
         x=history_df["epoch"], y=history_df["train_acc"] * 100, mode="lines",
@@ -544,7 +538,7 @@ def make_training_curve(history_df):
     ))
     fig.add_trace(go.Scatter(
         x=history_df["epoch"], y=history_df["val_acc"] * 100, mode="lines",
-        name="Validation (held-out circuits)",
+        name="Validation circuit",
         line=dict(color=ACCENT, width=2, dash="dot"),
         hovertemplate="Epoch %{x} · Val %{y:.1f}%<extra></extra>",
     ))
@@ -668,7 +662,7 @@ raw         = D["raw"]
 all_drivers  = config["drivers"]
 race_tags    = [f"{r['year']}_{r['race'].lower()}" for r in config["races"]]
 seasons      = sorted({r["year"] for r in config["races"]})
-metrics      = compute_headline_metrics(oof_df, D["embed_df"])
+metrics      = compute_headline_metrics(oof_df, D["cnn_folds"], D["sup_folds"])
 
 # ─────────────────────────────────────────────
 # Masthead
@@ -699,10 +693,10 @@ metric_card(cols[0], ACCENT, "Same-circuit acc",
             "XGBoost, stratified 5-fold")
 metric_card(cols[1], "#f97316", "Cross-circuit acc",
             f"{metrics['cross']*100:.1f}%" if "cross" in metrics else "n/a",
-            "Entire circuits held out")
+            "XGBoost, unseen circuits")
 metric_card(cols[2], "#a78bfa", "Silhouette",
-            f"{metrics['silhouette']:.2f}" if "silhouette" in metrics else "n/a",
-            "CNN embeddings, 32-dim")
+            f"{metrics['cnn_silhouette']:.2f}" if "cnn_silhouette" in metrics else "n/a",
+            "CNN, unseen circuits")
 metric_card(cols[3], "#facc15", "Random baseline",
             f"{100/len(all_drivers):.1f}%", f"1 in {len(all_drivers)} drivers")
 metric_card(cols[4], "#3b82f6", "Laps analysed",
@@ -759,14 +753,14 @@ with tab_overview:
             make_umap(umap_df, None if focus == "Show all" else focus),
             width="stretch", config={"displayModeBar": False},
         )
-        sil_txt = (f"Silhouette <b>{metrics['silhouette']:.2f}</b> across all 12 races. "
-                   if "silhouette" in metrics else "")
+        sil_txt = (f"On circuits the encoder never saw, the silhouette is "
+                   f"<b>{metrics['cnn_silhouette']:.2f}</b>. "
+                   if "cnn_silhouette" in metrics else "")
         st.markdown(
             f"<div class='note'>One dot per lap, UMAP-projected from the CNN's 32-dim "
-            f"embedding. {sil_txt}Clusters this separated across circuits the encoder "
-            f"never trained on is the strongest evidence here that something "
-            f"driver-specific is being learned &mdash; with the caveat in the Model "
-            f"tab about how much of it is really the car.</div>",
+            f"embedding. This map uses the final encoder, which was trained on all "
+            f"these laps, so read it as a picture and not as a test. {sil_txt}See the "
+            f"Model tab for how much of this could be the car.</div>",
             unsafe_allow_html=True,
         )
 
@@ -801,7 +795,7 @@ with tab_blind:
                 horizontal=True,
                 captions=[
                     f"Stratified 5-fold — {metrics.get('intrack', 0)*100:.1f}% overall",
-                    f"GroupKFold by race — {metrics.get('cross', 0)*100:.1f}% overall",
+                    f"Leave-one-circuit-out — {metrics.get('cross', 0)*100:.1f}% overall",
                 ],
             )
         with ctrl_right:
@@ -1024,13 +1018,14 @@ with tab_model:
         )
 
     with right:
-        slabel("CNN training, validated on unseen circuits")
+        slabel("CNN training, averaged over six folds")
         st.plotly_chart(make_training_curve(history_df), width="stretch",
                         config={"displayModeBar": False})
-        best_val = history_df["val_acc"].max() * 100
+        cnn_txt = (f"The test circuit scores <b>{metrics['cnn_acc']*100:.1f}%</b>. "
+                   if "cnn_acc" in metrics else "")
         st.markdown(
-            f"<div class='note'>Validation laps come from <b>entirely held-out "
-            f"circuits</b>, not merely unseen laps, peaking at <b>{best_val:.1f}%</b>. "
+            f"<div class='note'>Each fold trains on four circuits, picks its checkpoint "
+            f"on a fifth and is tested once on the sixth. {cnn_txt}"
             f"That it beats the feature-based model by such a margin is itself a "
             f"warning sign — see below.</div>",
             unsafe_allow_html=True,
@@ -1056,9 +1051,9 @@ with tab_model:
         <div class='panel'>
           <div style='font-family:Barlow Condensed;font-size:1.6rem;font-weight:700;
           color:#f97316;line-height:1;'>{metrics.get('cross', 0)*100:.1f}%</div>
-          <div class='metric-label' style='margin-top:6px;'>Held-out circuit · GroupKFold by race</div>
-          <div class='metric-note'>Whole circuits are removed from training, so nothing
-          from the test track leaks in. The <b>{gap:.1f} point</b> drop is the honest
+          <div class='metric-label' style='margin-top:6px;'>Held-out circuit · leave-one-circuit-out</div>
+          <div class='metric-note'>Every race at the test circuit, in both seasons, is
+          removed from training. The <b>{gap:.1f} point</b> drop is the honest
           cost of generalising to a track the model has never seen.</div>
         </div>""", unsafe_allow_html=True)
 
@@ -1069,10 +1064,10 @@ with tab_model:
     <div class='panel' style='font-size:0.84rem;color:{TEXT_DIM};line-height:1.7;'>
       <p style='margin:0 0 0.9rem;'><b style='color:{TEXT};'>The car is a confound, and
       it showed up concretely.</b> An early version fed <code>RPM</code> to the CNN and
-      scored a suspicious 99.4% on held-out circuits. RPM range is set almost entirely by
+      scored a suspicious 99.4%. RPM range is set almost entirely by
       the power unit, so the network was largely fingerprinting the car. Dropping the
-      channel took it to 94.2% — still far above the 61.2% the feature-based model
-      manages, which suggests <code>Speed</code> and <code>nGear</code> carry residual
+      channel lowered it, but the CNN still scores far above the feature-based
+      model, which suggests <code>Speed</code> and <code>nGear</code> carry residual
       car and aero signal too.</p>
       <p style='margin:0 0 0.9rem;'><b style='color:{TEXT};'>The clean experiment has not
       been run yet.</b> Comparing team-mates in identical machinery — Verstappen against
@@ -1086,21 +1081,21 @@ with tab_model:
 
     st.markdown("<div style='height:1.4rem'></div>", unsafe_allow_html=True)
 
-    sil_ce = metrics.get("silhouette")
-    sil_sc = compute_silhouette(D["contrast_df"])
-    if sil_sc is not None:
-        slabel("Encoder comparison")
+    if "cnn_acc" in metrics and "sup_acc" in metrics:
+        slabel("Encoder comparison on unseen circuits")
         st.markdown(f"""
         <div class='panel'>
           <table class='kv'>
-            <tr><td>Cross-entropy encoder — silhouette (32-dim)</td>
-                <td>{sil_ce:.2f}</td></tr>
+            <tr><td>Cross-entropy encoder — accuracy</td>
+                <td>{metrics['cnn_acc']*100:.1f}%</td></tr>
+            <tr><td>Supervised-contrastive encoder — k-NN accuracy</td>
+                <td>{metrics['sup_acc']*100:.1f}%</td></tr>
+            <tr><td>Cross-entropy encoder — silhouette (euclidean)</td>
+                <td>{metrics['cnn_silhouette']:.2f}</td></tr>
             <tr><td>Supervised-contrastive encoder — silhouette (cosine)</td>
-                <td>{sil_sc:.2f}</td></tr>
+                <td>{metrics['sup_silhouette']:.2f}</td></tr>
           </table>
-          <div class='metric-note' style='margin-top:0.8rem;'>Training the same backbone
-          with a SupCon objective, so that same-driver laps are pulled together directly
-          rather than as a side effect of classification, produces a visibly tighter
-          embedding space. Both were trained and scored on the same held-out-circuit
-          split.</div>
+          <div class='metric-note' style='margin-top:0.8rem;'>Same backbone, same folds.
+          The two silhouettes use different distance metrics, so compare the accuracies
+          first.</div>
         </div>""", unsafe_allow_html=True)
