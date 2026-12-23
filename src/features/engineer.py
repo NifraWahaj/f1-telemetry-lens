@@ -143,12 +143,12 @@ FEATURE_FUNCTIONS = {
 
 def extract_lap_features(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Group raw telemetry by (Driver, LapNumber) and compute
+    Group raw telemetry by driver, race, season and lap, and compute
     all features for each lap. Returns a DataFrame with one row per lap.
     """
     rows = []
 
-    group_cols = ["Driver", "Race", "LapNumber"] if "Race" in df.columns else ["Driver", "LapNumber"]
+    group_cols = [c for c in ("Driver", "Season", "Race", "LapNumber") if c in df.columns]
 
     for group_key, lap_df in df.groupby(group_cols):
         # Skip very short laps (in/out laps can have <50 samples)
@@ -171,7 +171,7 @@ def extract_lap_features(df: pd.DataFrame) -> pd.DataFrame:
             try:
                 row[feat_name] = feat_fn(lap_df)
             except Exception as e:
-                print(f"  [warn] {driver} lap {lap_num} — {feat_name} failed: {e}")
+                print(f"  [warn] {group_vals['Driver']} lap {group_vals['LapNumber']} — {feat_name} failed: {e}")
                 row[feat_name] = np.nan
 
         rows.append(row)
