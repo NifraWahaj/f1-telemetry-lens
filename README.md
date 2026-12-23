@@ -41,6 +41,8 @@ Do drivers have a signature in how they brake, use the throttle and shift gears?
 
 > **Correction.** Earlier versions of this README reported 61.2% (XGBoost), 94.2% (CNN) and 97.9% (SupCon). That split grouped laps by season and race, so a model tested on 2024 Monaco could have trained on 2023 Monaco. The CNN checkpoints were also chosen on the test races. The table above fixes both.
 
+Methods, full results and design decisions are in [docs/DETAILS.md](docs/DETAILS.md).
+
 ---
 
 ## Dashboard
@@ -148,11 +150,11 @@ Suzuka gives drivers away most: five of its six detected corners score 39% or mo
 
 | Pair | CNN, mean of 3 runs | Range | XGBoost |
 |---|:---:|:---:|:---:|
-| LEC / SAI | 89.5% | 83–95% | 73.0% |
-| HAM / RUS | 89.2% | 86–92% | 71.2% |
-| ALO / STR | 80.4% | 78–85% | 62.3% |
-| NOR / PIA | 77.4% | 74–82% | 51.3% |
-| VER / PER | 76.4% | 72–81% | 62.2% |
+| LEC / SAI | 89.5% | 83–95% | 70.2% |
+| HAM / RUS | 89.2% | 86–92% | 67.5% |
+| ALO / STR | 80.4% | 78–85% | 64.1% |
+| NOR / PIA | 77.4% | 74–82% | 52.8% |
+| VER / PER | 76.4% | 72–81% | 68.6% |
 
 Some cars log full throttle as 99 and others as 100. Removing that difference left the results within a few points, so it is not what the CNN relies on.
 
@@ -283,6 +285,7 @@ f1-telemetry-lens/
 │   │   ├── cnn_encoder.py        # 1D-CNN, cross-entropy
 │   │   └── contrastive_encoder.py# 1D-CNN, SupCon loss
 │   └── viz/make_figures.py       # README figures from saved artefacts
+├── docs/DETAILS.md               # methods, full results, design decisions
 ├── tests/                        # feature, split and resampling tests
 ├── notebooks/                    # EDA and analysis
 ├── data/features/                # features, OOF predictions, embeddings, UMAP coords
