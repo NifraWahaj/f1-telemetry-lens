@@ -26,7 +26,7 @@
 Do drivers have a signature in how they brake, use the throttle and shift gears? This project tests whether a model can learn one from raw telemetry, recognise the driver **on circuits it has never seen**, and tell the driver apart from the car.
 
 - **Data:** 3,582 race laps · 6 drivers (VER, HAM, ALO, LEC, SAI, NOR) · 12 Grands Prix across the 2023 and 2024 seasons
-- **Models:** an interpretable **XGBoost** baseline on 9 engineered features, a **1D-CNN** encoder trained on raw sequences, and a **Supervised Contrastive (SupCon)** variant
+- **Models:** an interpretable **XGBoost** baseline on 9 engineered features, a **1D-CNN** encoder trained on raw sequences, and a **Supervised Contrastive (SupCon)** variant. Also tested: adversarial car removal (DANN) and a self-supervised Transformer
 - **Evaluation:** leave-one-circuit-out. Both seasons of the test circuit are removed from training, and the CNNs pick their checkpoint on a separate validation circuit
 - **Product:** an interactive [Streamlit dashboard](https://f1-telemetry-lens.streamlit.app/) with a blind-identification challenge and a lap *sonifier* that turns telemetry into audio
 
@@ -38,6 +38,8 @@ Do drivers have a signature in how they brake, use the throttle and shift gears?
 | 1D-CNN (SupCon, k-NN probe) | Raw throttle / brake / speed / gear | – | **91.8%** |
 
 > **Driver or car?** Mostly the car. When Hamilton and Sainz changed teams in 2025, a CNN trained on 2023–24 recognised them on only 5% of laps and usually named a driver from the team that built their new car or engine. It can still tell teammates apart 76–90% of the time, so there is a driver signal too. [Details below](#5-driver-or-car).
+
+> **Can the car be removed?** Not with the standard fixes. Adversarial training and car-centred inputs hid part of the team but did not make drivers easier to recognise after a team change. [Details below](#6-trying-to-remove-the-car).
 
 > **Correction.** Earlier versions of this README reported 61.2% (XGBoost), 94.2% (CNN) and 97.9% (SupCon). That split grouped laps by season and race, so a model tested on 2024 Monaco could have trained on 2023 Monaco. The CNN checkpoints were also chosen on the test races. The table above fixes both.
 
@@ -169,6 +171,45 @@ In the Ferrari, Hamilton is taken for Sainz or Leclerc on 96% of laps. In the Wi
 
 So the CNN learns the car first and the driver second. The accuracies at the top of this page measure how well it recognises a driver **in a particular car**, and the fingerprint does not follow a driver to a new team.
 
+### 6. Trying to remove the car
+
+<img src="outputs/figures/results_car_removal.png" alt="Car removal results" width="100%">
+
+[`car_removal.py`](src/models/car_removal.py) trains the same small CNN in several ways on all 20 regular drivers of 2023–24, then tests it on five who had a new team in 2025: HAM, SAI, OCO, HUL and TSU. Each version is trained five times and always tested on unseen circuits.
+
+- **Adversarial (DANN):** a second output guesses the team, and gradient reversal trains the network to defeat it. The number is how strongly.
+- **Car-centred:** subtracts the average lap of both drivers in the same car and race.
+
+| Version | Team still readable | Right driver, 2023–24 | Right driver, new team | Change for new team |
+|---|:---:|:---:|:---:|:---:|
+| Regular CNN | 78% | 62.9% | 20.2% | – |
+| Adversarial, 0.1 | 78% | 64.6% | 20.2% | +0.1 (−4.2 to +4.2) |
+| Adversarial, 0.3 | 76% | 60.2% | 20.1% | 0.0 (−4.3 to +4.0) |
+| Adversarial, 1.0 | 59% | 31.8% | 24.1% | +3.9 (−8.7 to +16.4) |
+| Car-centred | 42% | 39.2% | 17.8% | −2.4 (−13.6 to +8.3) |
+| Centred + adversarial | 43% | 43.0% | 17.0% | −3.2 (−13.8 to +7.1) |
+| XGBoost | – | 17.1% | 16.4% | −3.8 (−20.8 to +13.9) |
+
+Guessing scores 5% for drivers and 10% for teams. Brackets are 95% intervals.
+
+**No version is clearly better than the regular CNN after a team change.** The ones that hide the most of the car also lose the most accuracy on 2023–24. That is expected when almost every driver had one team: there is little in the data to say which part of a lap is the driver.
+
+**Some drivers may carry over.** Naming one of 20 drivers is a hard test when the car points to someone else. An easier question is whether the model can tell a driver from the new teammate in the same car, after subtracting its score for the old teammate so that the old car cancels out. The regular CNN can for SAI, TSU and HAM (AUC 0.87–0.95, guessing is 0.5) but not for HUL and OCO (0.56 and 0.49). But the three high scores are also the three where the new teammate was in the training data, so the model may be recognising the teammate instead. This check was added after seeing the first results and covers five drivers, so it is a lead and not a conclusion.
+
+### 7. Does self-supervised pretraining help?
+
+<img src="outputs/figures/results_pretraining.png" alt="Pretraining results" width="75%">
+
+[`pretrain.py`](src/models/pretrain.py) trains a small Transformer to fill in hidden parts of laps without driver labels, then fine-tunes it to name one of 20 drivers from few or many labelled laps. Three runs, unseen circuits.
+
+| Labelled laps per driver and race | CNN | Transformer, pretrained | Transformer, from scratch | Gain from pretraining |
+|---|:---:|:---:|:---:|:---:|
+| 2 | 46.5% (40–52) | 16.8% (13–21) | 15.5% (12–19) | +1.2 (−2.9 to +5.2) |
+| 5 | 57.0% (52–62) | 20.5% (16–25) | 18.0% (13–23) | +2.5 (−2.9 to +7.8) |
+| All | 61.7% (57–66) | 23.9% (20–28) | 25.1% (20–30) | −1.2 (−5.9 to +3.3) |
+
+**The CNN wins by a wide margin at every size, and pretraining makes no measurable difference.** With two labelled laps per driver and race, the CNN already beats the Transformer trained on all of them. This is one Transformer design with untuned settings, on about 10,000 laps, so it says little about Transformers in general.
+
 ---
 
 ## How it works
@@ -219,16 +260,18 @@ flowchart LR
 
 ## Limitations & honest caveats
 
-- **The car dominates.** RPM was removed because it mostly reflects the power unit (an early CNN reached 99.4% with it), but `Speed` and `nGear` still carry the car. The [2025 test](#5-driver-or-car) shows how much. Only two drivers changed teams, and regulations and car development also shift between seasons.
+- **The car dominates.** RPM was removed because it mostly reflects the power unit (an early CNN reached 99.4% with it), but `Speed` and `nGear` still carry the car. The [2025 test](#5-driver-or-car) shows how much. Only five drivers changed teams, and regulations and car development also shift between seasons.
 - **Small number of classes.** Six drivers on four teams, with LEC/SAI as the only teammate pair, make the identification task easier than real-world use.
-- **Single seed, six circuits.** Accuracy ranges from 87% to 99% depending on the test circuit, so small differences between models should not be over-read.
+- **Six circuits, and a single seed for the main table.** Accuracy ranges from 87% to 99% depending on the test circuit, so small differences between models should not be over-read.
 
 ## Roadmap
 
 - [x] **Teammate study:** five pairs in the same car
 - [x] **Leave-one-circuit-out test split** for the CNNs, separate from checkpoint selection
 - [x] **Cross-team stability:** HAM and SAI in 2025
-- [ ] **Remove the car:** train the encoder so that it cannot predict the team, then repeat the 2025 test
+- [x] **Remove the car:** adversarial training and car-centred inputs, tested on five drivers with a new team. Neither worked
+- [x] **Self-supervised pretraining:** a masked Transformer compared with the CNN. The CNN is far better
+- [ ] **More team changes:** add seasons where drivers switched cars, so that driver and car can be separated
 - [x] **Corner-level fingerprints:** which corners reveal the most about a driver
 - [ ] **Anomaly detection:** flag laps that are out of distribution for a driver (damage, tyre drop-off, safety car)
 
@@ -260,6 +303,10 @@ python src/features/corners.py            # score each corner on its own
 python src/data/fetch_openf1.py           # teammates and 2025, about 45 min, no account needed
 python src/models/car_vs_driver.py pairs  # teammate test
 python src/models/car_vs_driver.py grid   # team-change test
+python src/models/car_removal.py          # 7 versions x 5 seeds, best on a GPU (about 40 min)
+python src/models/car_removal_results.py  # scores and confidence intervals
+python src/models/pretrain.py             # Transformer pretraining, best on a GPU (about 100 min)
+python src/models/pretrain_results.py     # scores and confidence intervals
 python src/viz/make_figures.py            # regenerate README figures
 pytest tests                              # split and resampling checks (pip install -r requirements-dev.txt)
 ```
@@ -283,6 +330,9 @@ f1-telemetry-lens/
 │   │   ├── baseline.py           # XGBoost + dual CV scheme
 │   │   ├── splits.py             # leave-one-circuit-out folds
 │   │   ├── cnn_encoder.py        # 1D-CNN, cross-entropy
+│   │   ├── car_vs_driver.py      # teammate and team-change tests
+│   │   ├── car_removal.py        # adversarial and car-centred training
+│   │   ├── pretrain.py           # masked Transformer pretraining
 │   │   └── contrastive_encoder.py# 1D-CNN, SupCon loss
 │   └── viz/make_figures.py       # README figures from saved artefacts
 ├── docs/DETAILS.md               # methods, full results, design decisions
