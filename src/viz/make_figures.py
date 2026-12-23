@@ -197,6 +197,68 @@ def car_vs_driver():
     _save(fig, "results_car_vs_driver.png")
 
 
+def car_removal():
+    summary = pd.read_csv(FEATURES_DIR / "car_removal_summary.csv").set_index(["measure", "method"])
+    names = {"baseline": "Regular CNN", "dann_0.1": "Adversarial, 0.1", "dann": "Adversarial, 0.3",
+             "dann_1.0": "Adversarial, 1.0", "centred": "Car-centred", "centred_dann": "Centred + adversarial"}
+    y = np.arange(len(names))[::-1]
+    fig, axes = plt.subplots(1, 3, figsize=(18, 4.8), gridspec_kw={"wspace": 0.16})
+    for ax, measure, chance, color, title in [
+        (axes[0], "team_probe", 0.1, "#f97316", "Team still readable (lower is better)"),
+        (axes[1], None, 0.05, None, "Names the right driver (higher is better)"),
+    ]:
+        shown = [(measure, color, 0, None)] if measure else [
+            ("known", "#3b82f6", 0.14, "2023-24"), ("moved", "#34d399", -0.14, "2025, new team")]
+        for m, c, shift, label in shown:
+            t = summary.loc[m].loc[list(names)]
+            ax.errorbar(t["score"], y + shift, xerr=[t["score"] - t["low"], t["high"] - t["score"]],
+                        fmt="o", color=c, ms=7, lw=2, label=label)
+        ax.axvline(chance, color=MUTED, ls=":", lw=1.2)
+        ax.set_xlim(0, 0.9)
+        ax.set_ylim(-0.5, len(y) - 0.5)
+        ax.set_yticks(y, list(names.values()) if measure else [""] * len(y))
+        ax.tick_params(axis="y", length=0)
+        ax.set_xlabel("Share of laps, 95% interval")
+        ax.set_title(title)
+        ax.grid(True, axis="x", color=GRID, lw=0.6)
+    axes[1].legend(fontsize=9, loc="lower right", frameon=False)
+
+    drivers = pd.read_csv(FEATURES_DIR / "car_removal_drivers.csv").set_index(["measure", "method"])
+    t = drivers.loc[("new_teammate_margin", "baseline")].sort_values(ascending=False)
+    ax = axes[2]
+    ax.bar(t.index, t, color="#3b82f6", width=0.6)
+    for x, v in enumerate(t):
+        ax.text(x, v + 0.02, f"{v:.2f}", ha="center", fontweight="bold", color=TEXT)
+    ax.axhline(0.5, color=MUTED, ls=":", lw=1.2)
+    ax.set_ylim(0, 1.1)
+    ax.yaxis.tick_right()
+    ax.set_title("Regular CNN, mover vs. new teammate (AUC)")
+    for ax in axes:
+        ax.spines[["top", "right", "left"]].set_visible(False)
+    _save(fig, "results_car_removal.png")
+
+
+def pretraining():
+    t = pd.read_csv(FEATURES_DIR / "pretrain_summary.csv", dtype={"laps_per_race": str})
+    models = {"cnn": ("CNN", "#3b82f6"), "transformer_pretrained": ("Transformer, pretrained", "#34d399"),
+              "transformer": ("Transformer, from scratch", "#f97316")}
+    fig, ax = plt.subplots(figsize=(9, 4.8))
+    for i, (model, (label, color)) in enumerate(models.items()):
+        m = t[t["model"] == model].set_index("laps_per_race").loc[["2", "5", "all"]]
+        x = np.arange(3) + (i - 1) * 0.26
+        ax.bar(x, m["score"], 0.24, color=color, label=label, ecolor=TEXT, capsize=3,
+               yerr=[m["score"] - m["low"], m["high"] - m["score"]])
+    ax.axhline(0.05, color=MUTED, ls=":", lw=1.2, label="Guessing")
+    ax.set_xticks(range(3), ["2", "5", "All"])
+    ax.set_xlabel("Labelled laps per driver and race")
+    ax.set_ylabel("Accuracy, unseen circuits")
+    ax.set_title("Twenty drivers, 2023-24, with 95% intervals")
+    ax.legend(fontsize=9, frameon=False, loc="upper left")
+    ax.set_ylim(0, 0.95)
+    ax.spines[["top", "right"]].set_visible(False)
+    _save(fig, "results_pretraining.png")
+
+
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     print("Generating README figures...")
@@ -205,6 +267,8 @@ def main():
     feature_importance()
     model_comparison()
     car_vs_driver()
+    car_removal()
+    pretraining()
 
 
 if __name__ == "__main__":
