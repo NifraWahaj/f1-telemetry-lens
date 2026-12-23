@@ -48,6 +48,8 @@ openf1:
     Singapore: "Singapore"
     Suzuka: "Suzuka"
   drivers: {VER: 1, PER: 11, HAM: 44, RUS: 63, LEC: 16, SAI: 55, NOR: 4, PIA: 81, ALO: 14, STR: 18}
+  # rest of the 2023-24 grid plus two 2025 teammates, used by car_removal.py
+  more_drivers: {GAS: 10, OCO: 31, HUL: 27, MAG: 20, TSU: 22, RIC: 3, ALB: 23, SAR: 2, BOT: 77, ZHO: 24, BEA: 87, BOR: 5}
 
 teammates:                 # same car in 2023 and 2024
   - [VER, PER]

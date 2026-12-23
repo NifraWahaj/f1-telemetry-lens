@@ -95,12 +95,13 @@ def fetch_driver(session_key: int, number: int, laps: pd.DataFrame) -> pd.DataFr
 
 def main():
     cfg = load_config()["openf1"]
+    numbers = {**cfg["drivers"], **cfg["more_drivers"]}
     for season in cfg["seasons"]:
         sessions = get("sessions", year=season, session_name="Race").set_index("circuit_short_name")
         for race, circuit in cfg["circuits"].items():
             session_key = int(sessions.loc[circuit, "session_key"])
             tag = f"{season}_{race.lower()}"
-            paths = {d: os.path.join(cfg["dir"], tag, f"{d}.parquet") for d in cfg["drivers"]}
+            paths = {d: os.path.join(cfg["dir"], tag, f"{d}.parquet") for d in numbers}
             missing = [d for d, p in paths.items() if not os.path.exists(p)]
             if not missing:
                 continue
@@ -108,7 +109,7 @@ def main():
             print(f"[race] {tag}", flush=True)
             laps = get("laps", session_key=session_key)
             for driver in missing:
-                df = fetch_driver(session_key, cfg["drivers"][driver], laps)
+                df = fetch_driver(session_key, numbers[driver], laps)
                 if df.empty:
                     print(f"  [skip] {driver}: no usable laps")
                     continue
