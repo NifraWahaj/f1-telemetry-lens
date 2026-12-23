@@ -59,6 +59,11 @@ def test_extract_lap_features_skips_short_laps():
     assert set(engineer.FEATURE_FUNCTIONS) <= set(out.columns)
 
 
+def test_same_lap_number_in_two_seasons_stays_separate():
+    laps = pd.concat([lap_table(100), lap_table(100).assign(Season=2024)])
+    assert engineer.extract_lap_features(laps)["Season"].tolist() == [2023, 2024]
+
+
 def test_failing_feature_becomes_nan(monkeypatch):
     def broken(lap):
         raise ValueError("boom")
